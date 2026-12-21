@@ -83,6 +83,7 @@ ANIMATIONS = {
 MARGIN = 24
 SIGNATURE_SECONDS = 0.50
 KARAOKE_SECONDS = 0.62
+KARAOKE_DONE_SECONDS = 0.48
 LINE_FADE_SECONDS = 0.24
 VIS_FADE_SECONDS = 0.20
 NEXT_ALPHA = 0.55
@@ -264,6 +265,9 @@ class Overlay(QWidget):
         self._line_progress = 0.0
         self._line_shown = 0.0
         self._karaoke_last = time.monotonic()
+        # Timestamp when the karaoke fill settled on a finished line, so the
+        # paint code can run a short completion shimmer instead of freezing.
+        self._line_done_at: float | None = None
 
         self._drag_origin: QPoint | None = None
         self._resize_origin: QPoint | None = None
@@ -358,6 +362,7 @@ class Overlay(QWidget):
             self._line_progress = 0.0
             self._line_shown = 0.0
             self._karaoke_last = time.monotonic()
+            self._line_done_at = None
         if changed and animate and self._cur_text and self.isVisible() and self._animation != "off":
             self._prev_text = self._cur_text
             self._cur_text = current
@@ -384,6 +389,8 @@ class Overlay(QWidget):
         if abs(p - self._line_progress) < 0.0005:
             return
         self._line_progress = p
+        if p < 0.98:
+            self._line_done_at = None
         if self._animation != "karaoke" or self._placeholder_active:
             return
         if not self._playing or not self.isVisible():
@@ -403,6 +410,7 @@ class Overlay(QWidget):
         self._line_progress = 0.0
         self._line_shown = 0.0
         self._karaoke_last = time.monotonic()
+        self._line_done_at = None
 
     def set_track(self, title: str, artist: str) -> None:
         self._track_title = title or ""
@@ -440,6 +448,7 @@ class Overlay(QWidget):
             self._kick_timer(30 if self._anim_start is not None else 50)
         elif not playing:
             self._line_shown = self._line_progress
+            self._line_done_at = None
         self._sync_eq_timer()
         self.update()
 
@@ -569,6 +578,8 @@ class Overlay(QWidget):
         if animation == "off":
             self._prev_text = ""
             self._anim_start = None
+        if animation != "karaoke":
+            self._line_done_at = None
         if animation == "karaoke":
             # Jump straight to the synced fill instead of easing from 0.
             self._line_shown = self._line_progress
@@ -904,11 +915,25 @@ class Overlay(QWidget):
                 self._line_shown = _clamp01(self._line_shown + step)
             else:
                 self._line_shown = self._line_progress
+            if self._line_progress >= 0.999 and abs(self._line_progress - self._line_shown) <= 0.001:
+                if self._line_done_at is None:
+                    self._line_done_at = now
+            elif self._line_progress < 0.999:
+                self._line_done_at = None
         else:
             # Paused / hidden / placeholder: the fill is frozen on the
             # synced position, never left lagging behind the target.
             self._line_shown = self._line_progress
             self._karaoke_last = now
+            if self._line_progress < 0.5 or not self.isVisible() or not self._playing:
+                self._line_done_at = None
+
+        done_active = False
+        if self._line_done_at is not None:
+            if now - self._line_done_at >= KARAOKE_DONE_SECONDS:
+                self._line_done_at = None
+            else:
+                done_active = True
 
         if self._vis_start is not None:
             progress = (now - self._vis_start) / VIS_FADE_SECONDS
@@ -926,15 +951,26 @@ class Overlay(QWidget):
         karaoke_animating = (
             karaoke_live and abs(self._line_progress - self._line_shown) > 0.0004
         )
-        if not transitioning and not karaoke_animating:
+        if not transitioning and not karaoke_animating and not done_active:
             self._timer.stop()
             self._sync_eq_timer()
         else:
-            # 30 fps while a line-change spring/fade is moving, 20 Hz for the
-            # steady word-fill sweep.
-            want = 30 if transitioning else 50
+            # 30 fps while a line-change spring/fade or completion shimmer is
+            # moving, 20 Hz for the steady word-fill sweep.
+            want = 30 if (transitioning or done_active) else 50
             if self._timer.interval() != want:
                 self._timer.setInterval(want)
+            if not self._timer.isActive():
+                self._timer.start()
+
+    def _line_done_progress(self) -> float | None:
+        """Progress 0..1 of the post-line completion shimmer, or None."""
+        if self._line_done_at is None:
+            return None
+        progress = (time.monotonic() - self._line_done_at) / KARAOKE_DONE_SECONDS
+        if progress <= 0.0 or progress >= 1.0:
+            return None
+        return progress
 
     # -- colors / fonts ---------------------------------------------------
 
@@ -1234,6 +1270,48 @@ class Overlay(QWidget):
             painter.setBrush(QColor(r, g, b, 220))
             painter.drawRoundedRect(QRectF(pad, y, max(3.0, float(self._progress_px)), 3.0), 1.5, 1.5)
 
+    def _draw_glyph_sweep(
+        self,
+        painter: QPainter,
+        items: list[tuple[QRectF, str, QFont]],
+        alpha: float,
+        progress: float,
+        span_x: float,
+        span_w: float,
+    ) -> None:
+        """Bright karaoke shimmer sweeping across already-drawn glyphs.
+
+        Used for the post-line completion flourish and while an incoming line
+        rises into place, so neither the end of a line nor the line change
+        ever looks like a frozen frame. Only runs for ~0.4 s per line.
+        """
+        t = _clamp01(progress)
+        if t <= 0.0 or t >= 1.0 or alpha <= 0.01 or span_w <= 1.0:
+            return
+        glyphs = QPainterPath()
+        for rect, text, font in items:
+            if not text:
+                continue
+            metrics = QFontMetricsF(font)
+            baseline = rect.center().y() + (metrics.ascent() - metrics.descent()) / 2.0
+            glyphs.addText(rect.x(), baseline, font, text)
+        if glyphs.isEmpty():
+            return
+        band = max(44.0, span_w * 0.30)
+        smooth = t * t * (3.0 - 2.0 * t)
+        cx = span_x - band + (span_w + band * 2.0) * smooth
+        hr, hg, hb = self._highlight()
+        grad = QLinearGradient(cx - band, 0.0, cx + band, 0.0)
+        grad.setColorAt(0.0, QColor(hr, hg, hb, 0))
+        grad.setColorAt(0.34, QColor(hr, hg, hb, int(70 * alpha)))
+        grad.setColorAt(0.50, QColor(255, 255, 255, int(205 * alpha)))
+        grad.setColorAt(0.66, QColor(hr, hg, hb, int(70 * alpha)))
+        grad.setColorAt(1.0, QColor(hr, hg, hb, 0))
+        painter.save()
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.fillPath(glyphs, grad)
+        painter.restore()
+
     # -- painting: bar shape ------------------------------------------------
 
     def _draw_bar_line(
@@ -1250,12 +1328,14 @@ class Overlay(QWidget):
         sweep_x: float | None = None,
         fill: float | None = None,
         rise: float = 0.0,
+        shine: float | None = None,
     ) -> None:
         if not text or alpha <= 0.01:
             return
         alpha = min(1.0, alpha)
         font = self._font(px, weight)
-        elided = QFontMetricsF(font).elidedText(text, Qt.TextElideMode.ElideRight, max_w)
+        metrics = QFontMetricsF(font)
+        elided = metrics.elidedText(text, Qt.TextElideMode.ElideRight, max_w)
         if not elided:
             return
         rect = QRectF(x, center_y - 18.0, max_w, 36.0)
@@ -1271,6 +1351,9 @@ class Overlay(QWidget):
         if fill is not None:
             # Karaoke: time-synced gradient fill over the dimmed line.
             self._draw_karaoke_line(painter, rect, flags, elided, font, fill, alpha)
+            if shine is not None:
+                text_w = min(max_w, metrics.horizontalAdvance(elided))
+                self._draw_glyph_sweep(painter, [(rect, elided, font)], alpha, shine, x, text_w)
             painter.restore()
             return
         if sweep_x is None:
@@ -1396,50 +1479,71 @@ class Overlay(QWidget):
         cur_text = _fit(self._cur_text, cur_px, QFont.Weight.DemiBold)
         next_text = _fit(self._next_text, next_px, QFont.Weight.Normal)
         old_text = _fit(self._prev_text, cur_px, QFont.Weight.DemiBold) if (animating and self._prev_text) else ""
+        done_p = self._line_done_progress()
 
+        # 1. outgoing line glides up and dissolves (cross-fading with the
+        #    incoming line instead of wiping out in place).
         if old_text:
-            out_p = _clamp01(u / 0.30)
+            out_p = _clamp01(u / 0.28)
             out_e = _ease_out_cubic(out_p)
-            clip_h = 21.0 * bar_scale
-            rest_top = y0 - 18.0
-            clip_top = rest_top + clip_h * out_e
-            painter.save()
-            painter.setClipRect(QRectF(0.0, clip_top, float(self.width()), 36.0 * bar_scale + 4.0))
             self._draw_bar_line(
-                painter, old_text, pad, max_w, y0, cur_px, QFont.Weight.DemiBold, 1.0 - out_p, rise=0.0
+                painter, old_text, pad, max_w, y0 - 14.0 * bar_scale * out_e, cur_px, QFont.Weight.DemiBold,
+                1.0 - out_p, scale=1.0 - 0.05 * out_e,
             )
-            painter.restore()
-            if u < 0.20:
-                self._draw_accent(painter, pad - 9.0, y0, 14.0 * bar_scale, 0.85 * (1.0 - u / 0.20))
+            if u < 0.24:
+                self._draw_accent(
+                    painter, pad - 9.0, y0 - 14.0 * bar_scale * out_e,
+                    14.0 * bar_scale * (1.0 - 0.35 * out_e), 0.85 * (1.0 - u / 0.24)
+                )
 
+        # 2. current line: when it is the old next line it rises from the
+        #    second row into the first with a spring pop, keeping the karaoke
+        #    fill running; when it just finished it gets a completion shimmer.
         if cur_text:
             rise = 0.0
+            scale = 1.0
             alpha = 1.0
             accent = 0.85
+            shine: float | None = None
             if animating:
                 if old_text:
-                    in_p = _clamp01((u - 0.14) / 0.76)
-                    in_e = _ease_out_back(in_p, 1.3)
-                    rise = 20.0 * bar_scale * (1.0 - in_e)
-                    alpha = _clamp01(in_p * 2.4)
-                    accent = 0.85 * _clamp01(in_p * 1.4)
+                    in_p = _clamp01((u - 0.10) / 0.80)
+                    spring = _ease_out_back(in_p, 1.2)
+                    ratio = next_px / float(cur_px)
+                    rise = (y1 - y0 + 10.0 * bar_scale) * (1.0 - spring)
+                    scale = ratio + (1.0 - ratio) * _clamp01(in_p * 1.2)
+                    alpha = _clamp01(in_p * 2.8)
+                    accent = 0.85 * _clamp01(in_p * 1.8)
+                    shine_p = _clamp01((in_p - 0.30) / 0.70)
+                    if 0.0 < shine_p < 1.0:
+                        shine = shine_p
                 else:
                     in_p = _clamp01(u / 0.7)
                     in_e = _ease_out_back(in_p, 1.2)
                     rise = 14.0 * bar_scale * (1.0 - in_e)
                     alpha = _clamp01(in_p * 2.2)
                     accent = 0.85 * _clamp01(in_p * 1.4)
+                    shine_p = _clamp01((in_p - 0.25) / 0.75)
+                    if 0.0 < shine_p < 1.0:
+                        shine = shine_p
+            elif done_p is not None:
+                shine = done_p
             self._draw_bar_line(
-                painter, cur_text, pad, max_w, y0, cur_px, QFont.Weight.DemiBold, alpha, rise=rise,
-                fill=self._line_shown,
+                painter, cur_text, pad, max_w, y0, cur_px, QFont.Weight.DemiBold, alpha,
+                scale=scale, rise=rise, fill=self._line_shown, shine=shine,
             )
-            self._draw_accent(painter, pad - 9.0, y0, 14.0 * bar_scale, accent)
+            pill_h = 14.0 * bar_scale
+            if done_p is not None:
+                pill_h *= 1.0 + 0.35 * math.sin(done_p * math.pi)
+                accent = min(1.0, accent + 0.15 * math.sin(done_p * math.pi))
+            self._draw_accent(painter, pad - 9.0, y0, pill_h, accent)
 
+        # 3. new next line slides up into the second row and fades in.
         if next_text:
             rise = 0.0
             alpha = NEXT_ALPHA
             if animating and old_text:
-                next_p = _clamp01((u - 0.42) / 0.58)
+                next_p = _clamp01((u - 0.40) / 0.60)
                 next_e = _ease_out_cubic(next_p)
                 rise = 12.0 * bar_scale * (1.0 - next_e)
                 alpha = NEXT_ALPHA * next_e
@@ -1567,6 +1671,7 @@ class Overlay(QWidget):
         progress: float,
         rise: float = 0.0,
         alpha: float = 1.0,
+        shine: float | None = None,
     ) -> None:
         """Karaoke lyric block: the sung prefix lights up word by word.
 
@@ -1600,6 +1705,12 @@ class Overlay(QWidget):
             frac = _clamp01((need - consumed) / float(count))
             consumed += count
             self._draw_karaoke_line(painter, rect, flags, line, font, frac, alpha)
+        if shine is not None:
+            items = [
+                (QRectF(x, top + index * line_h, width, line_h), line, font)
+                for index, line in enumerate(lines)
+            ]
+            self._draw_glyph_sweep(painter, items, alpha, shine, x, width)
         painter.restore()
 
     def _karaoke_layers(
@@ -1759,46 +1870,70 @@ class Overlay(QWidget):
             u = min(1.0, (time.monotonic() - self._anim_start) / self._anim_duration())
         animating = self._anim_start is not None and u < 1.0
         old_lines = self._wrap(self._prev_text, cur_font, inner) if (animating and self._prev_text) else []
+        done_p = self._line_done_progress()
 
         # 1. outgoing lyric glides up and dissolves through a clip band
         if old_lines:
             old_h = len(old_lines) * SQ_CUR_LINE_H * sq
-            out_p = _clamp01(u / 0.34)
+            out_p = _clamp01(u / 0.20)
             out_e = _ease_out_cubic(out_p)
-            old_y = y - 22.0 * sq * out_e
+            old_y = y - 16.0 * sq * out_e
             self._draw_block(
                 painter, old_lines, cur_font, pad, inner, old_y, SQ_CUR_LINE_H * sq,
                 1.0 - out_p,
                 clip_band=QRectF(-4.0, old_y - 2.0, float(self.width()) + 8.0, old_h + 6.0 * sq),
             )
+            if done_p is not None and out_p < 0.6:
+                self._draw_glyph_sweep(
+                    painter,
+                    [
+                        (QRectF(pad, old_y + index * SQ_CUR_LINE_H * sq, inner, SQ_CUR_LINE_H * sq), line, cur_font)
+                        for index, line in enumerate(old_lines)
+                    ],
+                    1.0 - out_p, done_p, pad, inner,
+                )
 
         if cur_lines:
             rise = 0.0
             alpha = 1.0
             accent = 0.85
+            shine: float | None = None
             if animating:
                 if self._prev_text:
                     in_p = _clamp01((u - 0.12) / 0.78)
                     in_e = _ease_out_back(in_p, 1.35)
-                    rise = 27.0 * sq * (1.0 - in_e)
-                    alpha = _clamp01(in_p * 2.4)
-                    accent = 0.85 * _clamp01(in_p * 1.4)
+                    rise = 34.0 * sq * (1.0 - in_e)
+                    alpha = _clamp01(in_p * 2.6)
+                    accent = 0.85 * _clamp01(in_p * 1.6)
+                    shine_p = _clamp01((in_p - 0.30) / 0.70)
+                    if 0.0 < shine_p < 1.0:
+                        shine = shine_p
                 else:
                     in_p = _clamp01(u / 0.7)
                     in_e = _ease_out_back(in_p, 1.25)
                     rise = 18.0 * sq * (1.0 - in_e)
                     alpha = _clamp01(in_p * 2.2)
                     accent = 0.85 * _clamp01(in_p * 1.4)
+                    shine_p = _clamp01((in_p - 0.25) / 0.75)
+                    if 0.0 < shine_p < 1.0:
+                        shine = shine_p
+            elif done_p is not None:
+                shine = done_p
             self._draw_karaoke_block(
                 painter, cur_lines, cur_font, pad, inner, y, SQ_CUR_LINE_H * sq,
-                self._line_shown, rise=rise, alpha=alpha,
+                self._line_shown, rise=rise, alpha=alpha, shine=shine,
             )
-            self._draw_accent(painter, pad - 9.0 * sq, y + cur_h / 2.0, min(cur_h, 18.0 * sq), accent)
+            pill_h = min(cur_h, 18.0 * sq)
+            if done_p is not None:
+                pulse = math.sin(done_p * math.pi)
+                pill_h *= 1.0 + 0.35 * pulse
+                accent = min(1.0, accent + 0.15 * pulse)
+            self._draw_accent(painter, pad - 9.0 * sq, y + cur_h / 2.0, pill_h, accent)
 
         # 2. next lyric eases into its resting slot
         if nxt_lines:
             if animating and self._prev_text:
-                next_p = _clamp01((u - 0.42) / 0.58)
+                next_p = _clamp01((u - 0.40) / 0.60)
                 next_e = _ease_out_cubic(next_p)
                 nxt_y = y + cur_h + gap + 16.0 * sq * (1.0 - next_e)
                 self._draw_block(

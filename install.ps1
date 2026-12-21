@@ -36,6 +36,30 @@ function Write-Note([string]$text) {
     Write-Host "    $text" -ForegroundColor DarkGray
 }
 
+# When the hosted one-line installer runs us as a child process it sets
+# SLO_PROGRESS_FILE; write "percent|fraction|headline|detail|line|next" so the
+# loading screen can animate the real install progress. Harmless when unset.
+function Write-InstallProgress(
+    [double]$Percent,
+    [double]$Frac,
+    [string]$Headline,
+    [string]$Detail,
+    [string]$Line,
+    [string]$Next
+) {
+    $path = $env:SLO_PROGRESS_FILE
+    if (-not $path) { return }
+    try {
+        $inv = [System.Globalization.CultureInfo]::InvariantCulture
+        $text = [string]::Format($inv, '{0:0.##}|{1:0.###}|{2}|{3}|{4}|{5}', $Percent, $Frac, $Headline, $Detail, $Line, $Next)
+        $tmp = $path + '.tmp'
+        [System.IO.File]::WriteAllText($tmp, $text, (New-Object System.Text.UTF8Encoding($false)))
+        Move-Item -LiteralPath $tmp -Destination $path -Force -ErrorAction SilentlyContinue
+    } catch {
+        # progress display is best-effort only
+    }
+}
+
 # Returns an array like @("python") or @("py", "-3") or a full exe path
 # array, or $null when no working Python 3.9+ is found.
 function Find-BasePython {
@@ -92,6 +116,7 @@ $launch = Join-Path $root "launch.vbs"
 $icon = Join-Path $root "app.ico"
 
 try {
+    Write-InstallProgress 2 -1 "Preparing Python" "Checking for Python 3.9+" "Preparing the Python environment" "Installing dependencies"
     Write-Host ""
     Write-Host "  Spotify Lyrics Overlay - installer" -ForegroundColor White
     Write-Note "Folder: $root"
@@ -107,10 +132,13 @@ try {
     Write-Step "Python environment (.venv)"
     if (Test-Path -LiteralPath $venvPy) {
         Write-Ok "using existing .venv"
+        Write-InstallProgress 24 1 "Python environment ready" "Using existing .venv" "Preparing the Python environment" "Installing dependencies"
     } else {
+        Write-InstallProgress 6 -1 "Looking for Python" "Checking installed Python versions" "Preparing the Python environment" "Installing dependencies"
         $py = Find-BasePython
         if (-not $py -and -not $NoWinget) {
             Write-Note "Python 3.9+ not found; trying winget (this can take a minute)..."
+            Write-InstallProgress 9 -1 "Installing Python" "winget is installing Python 3.12 (this can take a minute)" "Preparing the Python environment" "Installing dependencies"
             $winget = Get-Command winget -ErrorAction SilentlyContinue
             if ($winget) {
                 try {
@@ -127,11 +155,13 @@ try {
             throw "Python 3.9+ was not found. Install it from https://www.python.org/downloads/ (tick 'Add python.exe to PATH' and 'py launcher'), reopen the terminal and run this command again."
         }
         Write-Note "creating .venv with: $($py -join ' ')"
+        Write-InstallProgress 16 -1 "Creating the environment" "python -m venv .venv" "Preparing the Python environment" "Installing dependencies"
         $code = Invoke-Python $py @("-m", "venv", $venv)
         if ($code -ne 0 -or -not (Test-Path -LiteralPath $venvPy)) {
             throw "Could not create the Python environment (.venv). If Python was just installed, reopen the terminal and try again."
         }
         Write-Ok "created .venv"
+        Write-InstallProgress 24 1 "Python environment ready" "Created .venv" "Preparing the Python environment" "Installing dependencies"
     }
 
     # --- 2. Packages -----------------------------------------------------
@@ -146,19 +176,25 @@ try {
     }
     if ($code -eq 0) {
         Write-Ok "packages already installed"
+        Write-InstallProgress 58 1 "Dependencies ready" "Packages already installed" "Installing dependencies" "Finalizing installation"
     } else {
         Write-Note "Installing packages (one-time download, can take a minute)..."
+        Write-InstallProgress 30 -1 "Installing dependencies" "Updating pip" "Installing dependencies" "Finalizing installation"
         & $venvPy -m pip install --disable-pip-version-check --quiet --upgrade pip
         if ($LASTEXITCODE -ne 0) { throw "Could not update pip." }
+        Write-InstallProgress 40 -1 "Installing dependencies" "PySide6, requests, winrt (one-time download)" "Installing dependencies" "Finalizing installation"
         & $venvPy -m pip install --disable-pip-version-check --quiet -r (Join-Path $root "requirements.txt")
         if ($LASTEXITCODE -ne 0) { throw "Installing requirements.txt failed (check the internet connection and try again)." }
+        Write-InstallProgress 54 -1 "Installing dependencies" "Checking the imports" "Installing dependencies" "Finalizing installation"
         & $venvPy -c $probe 2>$null | Out-Null
         if ($LASTEXITCODE -ne 0) { throw "Packages installed but the import check still fails." }
         Write-Ok "packages installed"
+        Write-InstallProgress 58 1 "Dependencies installed" "PySide6, requests, winrt ready" "Installing dependencies" "Finalizing installation"
     }
 
     # --- 3. Generated app files -----------------------------------------
     Write-Step "App files"
+    Write-InstallProgress 64 -1 "Generating app files" "Checking bundled pictures and icons" "Finalizing installation" "Starting the overlay"
     $meadow = Join-Path $root "assets\meadow.png"
     if (Test-Path -LiteralPath $meadow) {
         Write-Ok "bundled meadow picture present"
@@ -182,6 +218,7 @@ try {
     }
 
     # --- 4. Shortcuts ----------------------------------------------------
+    Write-InstallProgress 76 -1 "Creating shortcuts" "Desktop + Start with Windows" "Finalizing installation" "Starting the overlay"
     if ($NoShortcuts) {
         Write-Step "Shortcuts skipped (-NoShortcuts)"
     } else {
@@ -215,9 +252,11 @@ try {
         Write-Step "Launch skipped (-NoLaunch)"
     } else {
         Write-Step "Starting the overlay"
+        Write-InstallProgress 92 -1 "Starting the overlay" "Launching in the system tray" "Finalizing installation" "Done"
         Start-Process -FilePath "wscript.exe" -ArgumentList ('"' + $launch + '"')
         Write-Note "It runs in the background; look for its icon in the system tray."
     }
+    Write-InstallProgress 100 1 "Installation complete" "Ready to use" "Finishing up" "Done"
 
     Write-Host ""
     Write-Host "Done. Spotify Lyrics Overlay is ready." -ForegroundColor Green

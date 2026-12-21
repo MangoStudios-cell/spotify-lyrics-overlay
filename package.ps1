@@ -36,6 +36,7 @@ $files = @(
     "app.ico",
     "launch.vbs",
     "install.ps1",
+    "install-online.template.ps1",
     "uninstall.ps1",
     "package.ps1",
     "build-exe.ps1",
@@ -91,34 +92,15 @@ $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant
 $sizeKb = [math]::Round($info.Length / 1KB, 1)
 
 $onlineScript = Join-Path $OutDir "install-online.ps1"
-$onlineTemplate = @'
-$ErrorActionPreference = 'Stop'
-Write-Host 'Downloading Spotify Lyrics Overlay...'
-$z = Join-Path $env:TEMP 'slo_download.zip'
-$d = Join-Path $env:TEMP 'slo_download'
-Invoke-WebRequest -Uri '<ZIP-URL>' -OutFile $z -UseBasicParsing
-$actual = (Get-FileHash -LiteralPath $z -Algorithm SHA256).Hash.ToLowerInvariant()
-if ($actual -ne '<SHA256>') { Remove-Item -LiteralPath $z -Force -ErrorAction SilentlyContinue; throw 'Checksum mismatch: the download was corrupted or the zip at the URL changed.' }
-Remove-Item -LiteralPath $d -Recurse -Force -ErrorAction SilentlyContinue
-Expand-Archive -LiteralPath $z -DestinationPath $d -Force
-$installer = (Get-ChildItem -LiteralPath $d -Recurse -Filter install.ps1 | Select-Object -First 1).FullName
-if (-not $installer) { throw 'The zip did not contain install.ps1.' }
-# Install into a stable per-user folder (not %TEMP%) so shortcuts and the
-# Start-with-Windows entry keep working after temp cleanup and updates.
-$dest = Join-Path $env:LOCALAPPDATA 'Programs\SpotifyLyricsOverlay'
-New-Item -ItemType Directory -Path $dest -Force | Out-Null
-Get-CimInstance Win32_Process -Filter "Name='pythonw.exe'" | Where-Object { $_.CommandLine -and $_.CommandLine -like "*$dest*" } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
-Start-Sleep -Milliseconds 500
-Copy-Item -Path (Join-Path (Split-Path -Parent $installer) '*') -Destination $dest -Recurse -Force
-Remove-Item -LiteralPath $z -Force -ErrorAction SilentlyContinue
-Remove-Item -LiteralPath $d -Recurse -Force -ErrorAction SilentlyContinue
-# Run the installer in its own PowerShell with -ExecutionPolicy Bypass, so it
-# still works when this script was pasted into a Restricted session (e.g.
-# "irm ... | iex" typed straight into a normal Windows PowerShell prompt).
-& powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $dest 'install.ps1')
-exit $LASTEXITCODE
-'@
+$templatePath = Join-Path $root "install-online.template.ps1"
+if (-not (Test-Path -LiteralPath $templatePath)) {
+    throw "Missing hosted installer template: $templatePath"
+}
+$onlineTemplate = [System.IO.File]::ReadAllText($templatePath, [System.Text.Encoding]::UTF8)
 $onlineBody = $onlineTemplate.Replace('<ZIP-URL>', $Url).Replace('<SHA256>', $hash)
+if ($onlineBody -match '<ZIP-URL>|<SHA256>') {
+    throw "The hosted installer template still has unreplaced placeholders."
+}
 # Write UTF-8 WITHOUT a BOM: a BOM read by Invoke-RestMethod and piped into
 # Invoke-Expression turns the first "$ErrorActionPreference" into garbage.
 [System.IO.File]::WriteAllText($onlineScript, $onlineBody, (New-Object System.Text.UTF8Encoding($false)))
@@ -126,9 +108,15 @@ $onlineBody = $onlineTemplate.Replace('<ZIP-URL>', $Url).Replace('<SHA256>', $ha
 $onlineUrl = ($Url -replace '/[^/]+$', '/install-online.ps1')
 $oneLiner = 'powershell -NoProfile -ExecutionPolicy Bypass -Command "irm ''' + $onlineUrl + ''' | iex"'
 # -EncodedCommand is the primary shareable line: it works the same in
-# PowerShell, Windows Terminal and cmd.exe, needs no quoting, and is not
-# tripped up by terminals/policies that block "irm ... | iex".
-$encodedCommand = 'powershell -NoProfile -ExecutionPolicy Bypass -EncodedCommand ' + [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($onlineBody))
+# PowerShell, Windows Terminal and cmd.exe and needs no quoting. It embeds a
+# tiny bootstrap (download + run the hosted loading-screen installer) so the
+# encoded line stays short even though the hosted script is ~30 KB.
+$bootstrap = @(
+    "`$ErrorActionPreference = 'Stop'",
+    "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12",
+    "Invoke-Expression (Invoke-RestMethod '$onlineUrl')"
+) -join "`n"
+$encodedCommand = 'powershell -NoProfile -ExecutionPolicy Bypass -EncodedCommand ' + [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($bootstrap))
 
 Write-Host ""
 Write-Host "Packaged: $zip" -ForegroundColor Green
@@ -146,7 +134,9 @@ Write-Host ("  " + $encodedCommand)
 Write-Host ""
 Write-Host "Short alternative (same thing via a readable URL; works where remote scripts are allowed):"
 Write-Host ""
-Write-Host ("  " + $oneLiner)
+Write-Host ("  powershell -NoProfile -ExecutionPolicy Bypass -Command `"irm '$onlineUrl' | iex`"")
+Write-Host ""
+Write-Host ("  (or directly in PowerShell / Windows Terminal: irm '$onlineUrl' | iex )")
 Write-Host ""
 Write-Host "Publish both files in the same GitHub release:"
 Write-Host "  gh release create vX.Y.Z `"$zip`" `"$onlineScript`" --repo <owner>/<repo>"
