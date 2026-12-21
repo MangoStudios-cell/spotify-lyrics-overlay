@@ -112,10 +112,16 @@ Start-Sleep -Milliseconds 500
 Copy-Item -Path (Join-Path (Split-Path -Parent $installer) '*') -Destination $dest -Recurse -Force
 Remove-Item -LiteralPath $z -Force -ErrorAction SilentlyContinue
 Remove-Item -LiteralPath $d -Recurse -Force -ErrorAction SilentlyContinue
-& (Join-Path $dest 'install.ps1')
+# Run the installer in its own PowerShell with -ExecutionPolicy Bypass, so it
+# still works when this script was pasted into a Restricted session (e.g.
+# "irm ... | iex" typed straight into a normal Windows PowerShell prompt).
+& powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $dest 'install.ps1')
+exit $LASTEXITCODE
 '@
 $onlineBody = $onlineTemplate.Replace('<ZIP-URL>', $Url).Replace('<SHA256>', $hash)
-Set-Content -LiteralPath $onlineScript -Value $onlineBody -Encoding UTF8
+# Write UTF-8 WITHOUT a BOM: a BOM read by Invoke-RestMethod and piped into
+# Invoke-Expression turns the first "$ErrorActionPreference" into garbage.
+[System.IO.File]::WriteAllText($onlineScript, $onlineBody, (New-Object System.Text.UTF8Encoding($false)))
 
 $onlineUrl = ($Url -replace '/[^/]+$', '/install-online.ps1')
 $oneLiner = 'powershell -NoProfile -ExecutionPolicy Bypass -Command "irm ''' + $onlineUrl + ''' | iex"'
