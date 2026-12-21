@@ -1,11 +1,22 @@
 from __future__ import annotations
 
+import time
+
 import pytest
-from PySide6.QtCore import QSize
-from PySide6.QtGui import QColor, QImage
+from PySide6.QtCore import QSize, Qt
+from PySide6.QtGui import QColor, QFont, QImage
 
 import settings as settings_store
-from overlay import ACCENTS, ANIMATIONS, SHAPES, THEMES, Overlay
+from overlay import (
+    ACCENTS,
+    AMBIENT_FRAME_MS,
+    ANIMATIONS,
+    FADE_FRAME_MS,
+    FRAME_MS,
+    SHAPES,
+    THEMES,
+    Overlay,
+)
 
 
 @pytest.fixture()
@@ -267,3 +278,73 @@ def test_set_track_and_placeholder_modes(overlay):
     assert _opaque_pixels(img) > 100
     overlay.set_content("Real lyric", "Next")
     assert overlay._placeholder_active is False
+
+
+def test_single_frame_timer_drives_aurora_and_karaoke(overlay):
+    assert overlay._timer.timerType() == Qt.TimerType.PreciseTimer
+    # There is no second repaint timer drifting against the frame timer.
+    assert not hasattr(overlay, "_eq_timer")
+    overlay.set_shape("bar")
+    overlay.set_aurora(True)
+    overlay.set_content("First line", "Second line", animate=False)
+    overlay.set_playing(True)
+    overlay.set_line_progress(0.4)
+    overlay._tick()
+    assert overlay._timer.isActive()
+    assert overlay._timer.interval() == FRAME_MS
+
+    phase = overlay._fx_phase
+    overlay._fx_last_tick = time.monotonic() - 0.05
+    overlay._tick()
+    assert overlay._fx_phase > phase
+
+    # Pausing freezes the aurora and lets the shared timer stop once settled.
+    overlay.set_playing(False)
+    overlay._tick()
+    assert not overlay._timer.isActive()
+    frozen = overlay._fx_phase
+    overlay._fx_last_tick = time.monotonic() - 0.05
+    overlay._tick()
+    assert overlay._fx_phase == frozen
+
+
+def test_aurora_alone_keeps_one_steady_timer(overlay):
+    overlay.set_shape("bar")
+    overlay.set_animation("fade")
+    overlay.set_aurora(True)
+    overlay.set_content("Line", "Next", animate=False)
+    overlay.set_playing(True)
+    overlay._tick()
+    # Aurora drifts on the ambient tier of the same timer, never a second timer.
+    assert overlay._timer.isActive() and overlay._timer.interval() == AMBIENT_FRAME_MS
+    overlay.set_aurora(False)
+    overlay._tick()
+    assert not overlay._timer.isActive()
+
+
+def test_fade_in_runs_faster_then_settles(overlay):
+    overlay.set_shape("bar")
+    overlay.set_aurora(True)
+    overlay.set_playing(True)
+    overlay._vis_alpha = 0.0
+    overlay.set_visible(True)
+    overlay._tick()
+    assert overlay._timer.isActive() and overlay._timer.interval() == FADE_FRAME_MS
+    overlay._vis_start = time.monotonic() - 1.0
+    overlay._tick()
+    assert overlay._vis_start is None and overlay._vis_alpha == pytest.approx(1.0)
+    assert overlay._timer.interval() == AMBIENT_FRAME_MS
+    overlay.set_playing(False)
+    overlay._tick()
+    assert not overlay._timer.isActive()
+
+
+def test_elide_cache_reuses_and_invalidates(overlay):
+    font = overlay._font(16, QFont.Weight.DemiBold)
+    first = overlay._elide("A very long lyric line that will not fit", font, 60.0)
+    assert first.endswith("\u2026") or first.endswith("...")
+    assert len(overlay._elide_cache) == 1
+    assert overlay._elide("A very long lyric line that will not fit", font, 60.0) == first
+    assert len(overlay._elide_cache) == 1
+    overlay.set_text_scale(1.2)
+    assert overlay._elide_cache == {}

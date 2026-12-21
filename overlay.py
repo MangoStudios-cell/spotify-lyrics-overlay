@@ -90,6 +90,17 @@ LINE_FADE_SECONDS = 0.24
 VIS_FADE_SECONDS = 0.20
 NEXT_ALPHA = 0.55
 
+# Frame cadence. One PreciseTimer drives every continuous motion (karaoke
+# sweep, line changes, aurora, equalizer, audio reactivity), so repaints land on
+# a single regular beat instead of two timers drifting against each other. A
+# CoarseTimer 50 ms interval rounds up to the 15.6 ms Windows tick (62.5 ms,
+# i.e. 16 fps), which made the sweep look visibly stepped.
+FRAME_MS = 33
+FADE_FRAME_MS = 16
+# Slow ambient motion only (aurora drift, square equalizer bars) does not need
+# 30 fps; it shares the same timer at a lower rate instead of starting a second.
+AMBIENT_FRAME_MS = 66
+
 # bar layout
 BAR_PAD_X = 18.0
 BAR_ROW0_CY = 23.0
@@ -346,21 +357,19 @@ class Overlay(QWidget):
         # frame, so the static card background and shaped lyric layers are
         # reused instead of being re-rendered at animation frame rate.
         self._wrap_cache: dict[tuple, list[str]] = {}
+        self._elide_cache: dict[tuple, str] = {}
         self._karaoke_cache: dict[tuple, tuple[QPixmap, QPixmap, float, float]] = {}
         self._chrome_pixmap: QPixmap | None = None
         self._chrome_key: tuple | None = None
+        self._picture_stat: tuple[str, float, float] | None = None
 
         self._timer = QTimer(self)
-        self._timer.setTimerType(Qt.TimerType.CoarseTimer)
-        self._timer.setInterval(50)
+        self._timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self._timer.setInterval(FRAME_MS)
         self._timer.timeout.connect(self._tick)
 
         self._fx_phase = 0.0
         self._fx_last_tick: float | None = None
-
-        self._eq_timer = QTimer(self)
-        self._eq_timer.setInterval(90)
-        self._eq_timer.timeout.connect(self._fx_tick)
 
         self._restore_position()
         self.setCursor(Qt.CursorShape.ArrowCursor if self._locked else Qt.CursorShape.OpenHandCursor)
@@ -437,7 +446,7 @@ class Overlay(QWidget):
             self._prev_text = self._cur_text
             self._cur_text = current
             self._anim_start = time.monotonic()
-            self._kick_timer(30 if self._animation == "karaoke" else 16)
+            self._kick_timer(FRAME_MS)
         else:
             self._prev_text = ""
             self._cur_text = current
@@ -446,7 +455,7 @@ class Overlay(QWidget):
                 # First lyric line (no previous text to slide out): karaoke
                 # still gets its spring-rise entrance.
                 self._anim_start = time.monotonic()
-                self._kick_timer(30)
+                self._kick_timer(FRAME_MS)
             self.update()
 
     def set_line_progress(self, progress: float) -> None:
@@ -474,7 +483,7 @@ class Overlay(QWidget):
             return
         if not self._timer.isActive():
             self._karaoke_last = time.monotonic()
-            self._kick_timer(30 if self._anim_start is not None else 50)
+            self._kick_timer(FRAME_MS)
 
     def restart_line_fill(self) -> None:
         """Restart the karaoke sweep at 0 for a new line, even if the text
@@ -517,7 +526,7 @@ class Overlay(QWidget):
         if playing and self._animation == "karaoke" and self.isVisible() and not self._placeholder_active:
             # Resume the smooth fill sweep from where it froze.
             self._karaoke_last = time.monotonic()
-            self._kick_timer(30 if self._anim_start is not None else 50)
+            self._kick_timer(FRAME_MS)
         elif not playing:
             self._line_shown = self._line_progress
             self._line_done_at = None
@@ -611,6 +620,7 @@ class Overlay(QWidget):
         self._custom_image = path if isinstance(path, str) and path else None
         self._bg_pixmap_key = None
         self._bg_source_key = None
+        self._picture_stat = None
         self.update()
 
     def set_custom_size(self, width: int, height: int) -> None:
@@ -659,7 +669,7 @@ class Overlay(QWidget):
             self._line_shown = self._line_progress
             self._karaoke_last = time.monotonic()
             if self.isVisible() and self._playing and self._line_progress > 0.0:
-                self._kick_timer(30 if self._anim_start is not None else 50)
+                self._kick_timer(FRAME_MS)
         self._sync_eq_timer()
         self.update()
 
@@ -777,9 +787,7 @@ class Overlay(QWidget):
         self._audio_bass = bass
         self._audio_pulse = pulse
         if self._playing and self.isVisible():
-            if not self._timer.isActive():
-                self._timer.setInterval(30)
-                self._timer.start()
+            self._kick_timer(FRAME_MS)
             self.update()
 
     def set_font_family(self, family: str) -> None:
@@ -789,6 +797,7 @@ class Overlay(QWidget):
         self._font_family = family
         self._fonts.clear()
         self._wrap_cache.clear()
+        self._elide_cache.clear()
         self._karaoke_cache.clear()
         self.update()
 
@@ -802,6 +811,7 @@ class Overlay(QWidget):
         self._text_scale = scale
         self._fonts.clear()
         self._wrap_cache.clear()
+        self._elide_cache.clear()
         self._karaoke_cache.clear()
         self.update()
 
@@ -814,6 +824,7 @@ class Overlay(QWidget):
             return
         self._line_spacing = value
         self._wrap_cache.clear()
+        self._elide_cache.clear()
         self._karaoke_cache.clear()
         self.update()
 
@@ -971,25 +982,16 @@ class Overlay(QWidget):
             )
         )
 
+    def _fx_live(self) -> bool:
+        """True while the aurora or the square equalizer needs a live repaint."""
+        if not (self.isVisible() and self._playing and self._animation != "off"):
+            return False
+        return bool(self._aurora or (self._shape == "square" and self._show_title))
+
     def _sync_eq_timer(self) -> None:
-        eq_active = (
-            self._shape == "square"
-            and self._show_title
-            and self._playing
-            and self._animation != "off"
-            and self.isVisible()
-        )
-        aurora_active = (
-            self._aurora
-            and self._playing
-            and self._animation != "off"
-            and self.isVisible()
-        )
-        active = eq_active or aurora_active
-        if active and not self._eq_timer.isActive():
-            self._eq_timer.start()
-        elif not active and self._eq_timer.isActive():
-            self._eq_timer.stop()
+        """Start the shared frame timer if aurora/equalizer motion just became live."""
+        if self._fx_live() and not self._timer.isActive():
+            self._kick_timer(AMBIENT_FRAME_MS)
 
     # -- window styling ---------------------------------------------------
 
@@ -1021,7 +1023,7 @@ class Overlay(QWidget):
         self._sync_eq_timer()
 
     def hideEvent(self, event) -> None:  # noqa: N802
-        self._eq_timer.stop()
+        self._timer.stop()
         super().hideEvent(event)
 
     def resizeEvent(self, event) -> None:  # noqa: N802
@@ -1143,20 +1145,20 @@ class Overlay(QWidget):
         return SIGNATURE_SECONDS
 
     def _kick_timer(self, interval: int) -> None:
-        """Start (or retarget) the animation timer.
+        """Start (or retarget) the shared frame timer.
 
-        Karaoke fill settles at 20 Hz, line-change springs run at ~30 Hz and
-        fades/other animations at ~60 Hz, so idle CPU stays near zero while
-        the motion still looks fluid.
+        Everything that moves shares one timer so frames are evenly spaced;
+        it stops as soon as nothing is animating, so idle CPU stays at zero.
         """
         if self._timer.interval() != interval:
             self._timer.setInterval(interval)
         if not self._timer.isActive():
+            # Restart the aurora clock from now so it resumes where it froze.
+            self._fx_last_tick = None
             self._timer.start()
 
-    def _fx_tick(self) -> None:
-        """Advance the aurora phase / equalizer while playing (freezes on pause)."""
-        now = time.monotonic()
+    def _advance_fx(self, now: float) -> None:
+        """Advance the aurora phase while playing (freezes on pause/hide)."""
         if (
             self._fx_last_tick is not None
             and self._playing
@@ -1165,10 +1167,6 @@ class Overlay(QWidget):
         ):
             self._fx_phase += min(0.25, max(0.0, now - self._fx_last_tick))
         self._fx_last_tick = now
-        # During karaoke the animation timer is already painting; don't add
-        # a second repaint source for the equalizer (aurora still needs it).
-        if not self._timer.isActive() or self._aurora:
-            self.update()
 
     def _fade_to(self, target: float) -> None:
         if self._vis_start is None and abs(self._vis_alpha - target) < 0.005:
@@ -1178,10 +1176,11 @@ class Overlay(QWidget):
         self._vis_from = self._vis_alpha
         self._vis_to = target
         self._vis_start = time.monotonic()
-        self._kick_timer(16)
+        self._kick_timer(FADE_FRAME_MS)
 
     def _tick(self) -> None:
         now = time.monotonic()
+        self._advance_fx(now)
         if self._anim_start is not None and now - self._anim_start >= self._anim_duration():
             self._anim_start = None
             self._prev_text = ""
@@ -1246,13 +1245,27 @@ class Overlay(QWidget):
         karaoke_animating = (
             karaoke_live and abs(self._line_progress - self._line_shown) > 0.0004
         )
-        if not transitioning and not karaoke_animating and not done_active and not reactive_live:
+        # One driver for every continuous motion: karaoke sweep, line-change
+        # entrance/shimmer, visibility fades, aurora, equalizer and audio
+        # reactivity all repaint on the same timer, at a rate that matches what
+        # is actually moving: ~60 fps during a short show/hide fade, 30 fps
+        # while lyrics move, and a slower ambient beat for aurora/equalizer.
+        moving = (
+            self._anim_start is not None
+            or karaoke_animating
+            or done_active
+            or reactive_live
+        )
+        continuous = transitioning or moving or self._fx_live()
+        if not continuous or not self.isVisible():
             self._timer.stop()
-            self._sync_eq_timer()
         else:
-            # 30 fps while a line-change spring/fade or completion shimmer is
-            # moving, 20 Hz for the steady word-fill sweep.
-            want = 30 if (transitioning or done_active or reactive_live) else 50
+            if self._vis_start is not None:
+                want = FADE_FRAME_MS
+            elif moving:
+                want = FRAME_MS
+            else:
+                want = AMBIENT_FRAME_MS
             if self._timer.interval() != want:
                 self._timer.setInterval(want)
             if not self._timer.isActive():
@@ -1361,12 +1374,28 @@ class Overlay(QWidget):
             painter.end()
         return canvas
 
-    def _background_pixmap(self) -> QPixmap | None:
-        """User picture (or bundled meadow) fitted/zoomed to the card size."""
-        path = Path(self._custom_image) if self._custom_image else DEFAULT_PICTURE
+    def _picture_mtime(self, path: Path) -> float | None:
+        """mtime of a picture file, re-stat'ed at most once a second.
+
+        paintEvent calls _background_pixmap() every frame; a filesystem stat
+        per frame is pure overhead when the file almost never changes.
+        """
+        now = time.monotonic()
+        cached = self._picture_stat
+        if cached is not None and cached[0] == str(path) and now - cached[1] < 1.0:
+            return cached[2]
         try:
             mtime = path.stat().st_mtime
         except OSError:
+            return None
+        self._picture_stat = (str(path), now, mtime)
+        return mtime
+
+    def _background_pixmap(self) -> QPixmap | None:
+        """User picture (or bundled meadow) fitted/zoomed to the card size."""
+        path = Path(self._custom_image) if self._custom_image else DEFAULT_PICTURE
+        mtime = self._picture_mtime(path)
+        if mtime is None:
             return None
         dpr = self.devicePixelRatioF() or 1.0
         target_w = max(1, int(round(self.width() * dpr)))
@@ -1577,6 +1606,18 @@ class Overlay(QWidget):
             font.setStyleStrategy(QFont.StyleStrategy.PreferAntialias)
             self._fonts[key] = font
         return font
+
+    def _elide(self, text: str, font: QFont, max_w: float) -> str:
+        """Cached elidedText: the same line is re-elided on every frame."""
+        key = (text, font.pixelSize(), int(font.weight()), round(float(max_w), 1))
+        cached = self._elide_cache.get(key)
+        if cached is not None:
+            return cached
+        result = QFontMetricsF(font).elidedText(text, Qt.TextElideMode.ElideRight, max_w)
+        if len(self._elide_cache) > 64:
+            self._elide_cache.clear()
+        self._elide_cache[key] = result
+        return result
 
     def _wrap(self, text: str, font: QFont, max_width: float, max_lines: int = 2) -> list[str]:
         key = (text, font.pixelSize(), int(font.weight()), round(float(max_width), 1), max_lines)
@@ -1824,7 +1865,7 @@ class Overlay(QWidget):
         alpha = min(1.0, alpha)
         font = self._font(px, weight)
         metrics = QFontMetricsF(font)
-        elided = metrics.elidedText(text, Qt.TextElideMode.ElideRight, max_w)
+        elided = self._elide(text, font, max_w)
         if not elided:
             return
         rect = QRectF(x, center_y - 18.0, max_w, 36.0)
@@ -1981,8 +2022,7 @@ class Overlay(QWidget):
         def _fit(text: str, px: int, weight: QFont.Weight) -> str:
             if not text:
                 return ""
-            font = self._font(px, weight)
-            return QFontMetricsF(font).elidedText(text, Qt.TextElideMode.ElideRight, max_w)
+            return self._elide(text, self._font(px, weight), max_w)
 
         cur_text = _fit(self._cur_text, cur_px, QFont.Weight.DemiBold)
         next_text = _fit(self._secondary_text(), next_px, QFont.Weight.Normal)
@@ -2119,13 +2159,13 @@ class Overlay(QWidget):
         flags = int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         title_font = self._font(max(10, int(round(12 * _sq))), QFont.Weight.DemiBold)
         painter.setFont(title_font)
-        title = QFontMetricsF(title_font).elidedText(self._track_title, Qt.TextElideMode.ElideRight, text_w)
+        title = self._elide(self._track_title, title_font, text_w)
         painter.setPen(QColor(255, 255, 255, int(255 * 0.76)))
         painter.drawText(QRectF(text_x, cy - 14.0, text_w, 16.0), flags, title)
 
         artist_font = self._font(max(9, int(round(11 * _sq))), QFont.Weight.Normal)
         painter.setFont(artist_font)
-        artist = QFontMetricsF(artist_font).elidedText(self._track_artist, Qt.TextElideMode.ElideRight, text_w)
+        artist = self._elide(self._track_artist, artist_font, text_w)
         painter.setPen(QColor(255, 255, 255, int(255 * 0.44)))
         painter.drawText(QRectF(text_x, cy + 1.0, text_w, 14.0), flags, artist)
 
