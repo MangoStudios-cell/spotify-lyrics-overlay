@@ -2,6 +2,8 @@
 
 Live, time-synced lyrics in a small always-on-top widget in the corner of your screen. Works with **Spotify**, **Apple Music**, **SoundCloud**, **YouTube Music**, and any other player that shows up in the Windows media controls (SMTC). No login, no API keys, no browser tab needed: it reads the track and playback position from the Windows media session and fetches synced `.lrc` lyrics from [LRCLIB](https://lrclib.net).
 
+**v1.3.1** smooths animation frame pacing with one shared 30 fps timer (60 fps show/hide fades, slower ambient rate for aurora/equalizer only) and cuts per-frame paint cost (cached text eliding, once-a-second picture stat). No feature or settings changes.
+
 **v1.3.0 adds** an ad-free built-in song search & player (Audius full tracks, Deezer/Apple previews, local files), album-art cards with automatic accent colors, a full **Preferences** window, shareable theme look codes, dual-language translated lyrics, per-app lyric offsets with tap-to-sync, manual lyric search + local `.lrc` folders, background picture polish, **Call captions ("Discord presence")** that transcribe call audio locally and label who is speaking, an optional audio-reactive meter, snap-to-corner + hide-in-fullscreen, an update checker, an unsigned standalone exe, and a CI test suite.
 
 ## Install on Windows (one line)
@@ -37,6 +39,12 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
    The `/releases/latest/download/...` link inside `install-online.ps1` always serves the newest release.
 
 Shorter alternative: `irm 'https://github.com/MangoStudios-cell/spotify-lyrics-overlay/releases/latest/download/install-online.ps1' | iex` — paste it straight into Windows PowerShell, PowerShell 7 or a terminal. Both forms fetch the same hosted `install-online.ps1` (served without a BOM, 100% ASCII so Windows PowerShell 5.1 decodes it correctly), which runs `install.ps1` in a child PowerShell with `-ExecutionPolicy Bypass`, so the default `Restricted` policy does not block it. The encoded command is the primary one because it needs no quoting and behaves the same in PowerShell, Windows Terminal and cmd. The hosted script is ~34 KB (it carries the loading-screen renderer), so the encoded command only embeds a tiny bootstrap that downloads and runs it.
+
+## What's new in v1.3.1
+
+- **Smoother motion.** All continuous animation (karaoke sweep, line-change slides, aurora, square equalizer, audio-reactive glow) now runs from one 30 fps high-precision timer instead of two drifting timers; on Windows the old coarse timer was really firing at 16 fps, so the karaoke fill looked stepped and line changes stuttered. Show/hide fades still run at ~60 fps, and aurora/equalizer-only motion drops to a quiet ~15 fps ambient rate. The timer stops completely when paused or idle.
+- **Cheaper frames.** Repeated elided lyric/title strings are cached per font/size, and the background picture file is re-checked once a second instead of every frame (per-frame paint cost roughly 11-20% lower in benchmarks).
+- **Everything from v1.3.0** (below) is unchanged; your settings, caches, pictures and look codes carry over automatically.
 
 ## What's new in v1.3.0
 
@@ -337,7 +345,7 @@ Or by hand: quit from the tray (`Ctrl+Shift+Q`), delete the Desktop shortcut and
 | `lyrics.py` | LRCLIB client, local `.lrc` lookup, manual lyric search + saved overrides, LRC parser, caches |
 | `hotkeys.py` | Global hotkeys + transient hotkeys (tap-to-sync) |
 | `settings.py` | Settings (schema v3) and data paths (`lyrics-cache`, `lyrics`, `lyric-overrides`, `artwork`, `translations`, `looks`, `models`, `pictures`) |
-| `version.py` | App version (`1.3.0`) and GitHub release endpoints |
+| `version.py` | App version (`1.3.1`) and GitHub release endpoints |
 | `presets.py` | Shareable look codes (`SLO1-…`) and `.slo` files |
 | `artwork.py` | Dominant accent colour extraction from album art |
 | `translate.py` | MyMemory translation client + disk cache |
