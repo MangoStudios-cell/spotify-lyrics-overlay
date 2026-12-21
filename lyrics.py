@@ -12,10 +12,10 @@ from pathlib import Path
 
 import requests
 
-from settings import CACHE_DIR
+from settings import CACHE_DIR, LOCAL_LYRICS_DIR, OVERRIDES_DIR
+from version import USER_AGENT
 
 API = "https://lrclib.net/api"
-USER_AGENT = "SpotifyLyricsOverlay/1.1 (local Windows desktop app)"
 TIMEOUT = 8.0
 NEGATIVE_TTL = 6 * 3600
 
@@ -110,14 +110,192 @@ def cache_key(title: str, artist: str, duration: float) -> str:
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()
 
 
+@dataclass(frozen=True)
+class LyricsCandidate:
+    """One lyric search result (manual search dialog or CLI-style lookup)."""
+
+    origin: str  # "lrclib" or "local"
+    id: str
+    title: str
+    artist: str
+    album: str = ""
+    duration: float = 0.0
+    raw: str = ""
+    synced: bool = False
+    filename: str = ""
+
+    @property
+    def label(self) -> str:
+        minutes, seconds = divmod(int(round(self.duration or 0)), 60)
+        length = f"{minutes}:{seconds:02d}" if self.duration else "?"
+        if self.origin == "local":
+            return f"[Local] {self.title} — {self.artist or 'Unknown'} ({length})  {self.filename}"
+        return f"{self.title} — {self.artist or 'Unknown'} · {self.album or '—'} ({length})"
+
+    def to_lyrics(self) -> Lyrics | None:
+        if not self.synced or not self.raw:
+            return None
+        source = f"Local file: {self.filename}" if self.origin == "local" else f"LRCLIB #{self.id}"
+        lyrics = parse_lrc(self.raw, source=source)
+        return lyrics if lyrics.has_timing else None
+
+
+def _read_lrc_file(path: Path) -> str:
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return ""
+    for encoding in ("utf-8-sig", "utf-16", "cp1252"):
+        try:
+            text = data.decode(encoding)
+            if text:
+                return text
+        except (UnicodeDecodeError, LookupError):
+            continue
+    return data.decode("utf-8", errors="replace")
+
+
+def _lrc_name_variants(title: str, artist: str) -> list[str]:
+    """Normalized file-stem candidates for a track, best first."""
+    title_clean = clean_title(title)
+    names: list[str] = []
+    for t in (title, title_clean):
+        if artist:
+            names.append(_normalize(f"{artist} - {t}"))
+            names.append(_normalize(f"{t} - {artist}"))
+        names.append(_normalize(t))
+    seen: list[str] = []
+    for name in names:
+        if name and name not in seen:
+            seen.append(name)
+    return seen
+
+
+def find_local_lrc(
+    title: str,
+    artist: str,
+    folders: list[Path] | tuple[Path, ...] | None = None,
+    duration: float = 0.0,
+) -> Lyrics | None:
+    """Find a matching synced .lrc file in the local lyrics folders.
+
+    Matches "Artist - Title.lrc", "Title - Artist.lrc" or "Title.lrc"
+    (case/punctuation-insensitive). Exact stem matches beat partial ones.
+    """
+    dirs: list[Path] = []
+    for folder in folders or []:
+        if folder is None:
+            continue
+        path = Path(folder)
+        if path not in dirs and path.is_dir():
+            dirs.append(path)
+    if not dirs:
+        return None
+    wanted = _lrc_name_variants(title, artist)
+    if not wanted:
+        return None
+    title_norm = _normalize(clean_title(title) or title)
+    artist_norm = _normalize(artist)
+    best_path: Path | None = None
+    best_score = 0.0
+    for folder in dirs:
+        try:
+            entries = sorted(folder.iterdir(), key=lambda p: p.name.lower())
+        except OSError:
+            continue
+        for entry in entries:
+            if not entry.is_file() or entry.suffix.lower() != ".lrc":
+                continue
+            stem = _normalize(entry.stem)
+            if not stem:
+                continue
+            score = 0.0
+            if stem in wanted:
+                # Earlier variants are more specific ("Artist - Title").
+                score = 100.0 - wanted.index(stem)
+            elif title_norm and stem == title_norm:
+                score = 90.0
+            elif title_norm and artist_norm and title_norm in stem and artist_norm in stem:
+                score = 70.0
+            elif title_norm and len(title_norm) >= 4 and title_norm in stem:
+                score = 40.0
+            if score > best_score:
+                best_score = score
+                best_path = entry
+    if best_path is None:
+        return None
+    raw = _read_lrc_file(best_path)
+    if not raw:
+        return None
+    lyrics = parse_lrc(raw, source=f"Local file: {best_path.name}")
+    return lyrics if lyrics.has_timing else None
+
+
+def _split_artist_title(text: str) -> tuple[str, str]:
+    for sep in (" - ", " – ", " — ", " | "):
+        if sep in text:
+            left, right = (part.strip() for part in text.split(sep, 1))
+            if left and right:
+                return left, right
+    return text.strip(), ""
+
+
 class LyricsClient:
     """Fetches synced lyrics once per track and caches them on disk."""
 
-    def __init__(self, cache_dir: Path = CACHE_DIR):
+    def __init__(self, cache_dir: Path = CACHE_DIR, local_dir: Path = LOCAL_LYRICS_DIR,
+                 overrides_dir: Path = OVERRIDES_DIR):
         self._dir = Path(cache_dir)
+        self._local_dir = Path(local_dir)
+        self._overrides_dir = Path(overrides_dir)
         self._session = requests.Session()
         self._session.headers.update({"User-Agent": USER_AGENT, "Accept": "application/json"})
         self._mem: dict[str, Lyrics | None] = {}
+
+    # -- manual picks (saved overrides) -----------------------------------
+
+    def _override_path(self, key: str) -> Path:
+        return self._overrides_dir / f"{key}.json"
+
+    def read_override(self, title: str, artist: str, duration: float = 0.0) -> Lyrics | None:
+        key = cache_key(title, artist, duration)
+        try:
+            data = json.loads(self._override_path(key).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        raw = data.get("raw") if isinstance(data, dict) else None
+        if not isinstance(raw, str) or not raw.strip():
+            return None
+        source = str(data.get("source") or "Saved lyric pick")
+        lyrics = parse_lrc(raw, source=source)
+        return lyrics if lyrics.has_timing else None
+
+    def set_override(self, title: str, artist: str, duration: float, raw: str,
+                     source: str = "Manual lyric pick") -> Lyrics | None:
+        """Pin a chosen synced LRC for a track (persisted across plays)."""
+        lyrics = parse_lrc(raw or "", source=source)
+        if not lyrics.has_timing:
+            return None
+        key = cache_key(title, artist, duration)
+        try:
+            self._overrides_dir.mkdir(parents=True, exist_ok=True)
+            self._override_path(key).write_text(
+                json.dumps({"title": title, "artist": artist, "duration": duration,
+                            "source": source, "raw": raw}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+        except OSError:
+            pass
+        self._mem[key] = lyrics
+        return lyrics
+
+    def clear_override(self, title: str, artist: str, duration: float) -> None:
+        key = cache_key(title, artist, duration)
+        self._mem.pop(key, None)
+        try:
+            self._override_path(key).unlink(missing_ok=True)
+        except OSError:
+            pass
 
     def forget(self, key: str) -> None:
         self._mem.pop(key, None)
@@ -126,11 +304,38 @@ class LyricsClient:
         except OSError:
             pass
 
-    def get(self, title: str, artist: str, album: str = "", duration: float = 0.0) -> Lyrics | None:
+    def local_folders(self, extra_dirs: list[Path] | tuple[Path, ...] | None = None) -> list[Path]:
+        folders: list[Path] = []
+        for folder in [self._local_dir, *(extra_dirs or [])]:
+            if folder is None:
+                continue
+            path = Path(folder)
+            if path not in folders:
+                folders.append(path)
+        return folders
+
+    def get(
+        self,
+        title: str,
+        artist: str,
+        album: str = "",
+        duration: float = 0.0,
+        local_dirs: list[Path] | tuple[Path, ...] | None = None,
+    ) -> Lyrics | None:
         title = (title or "").strip()
         artist = (artist or "").strip()
         if not title:
             return None
+        # 1. Manual pick: a saved override always wins, even over .lrc files.
+        override = self.read_override(title, artist, duration)
+        if override is not None:
+            return override
+        # 2. Local .lrc files always win over LRCLIB (offline + rare/local
+        # tracks). Cheap directory scan, not cached so dropping a new .lrc
+        # in the folder takes effect on the next play.
+        local = find_local_lrc(title, artist, self.local_folders(local_dirs), duration)
+        if local is not None:
+            return local
         key = cache_key(title, artist, duration)
         if key in self._mem:
             return self._mem[key]
@@ -142,6 +347,96 @@ class LyricsClient:
         self._mem[key] = lyrics
         self._write_disk(key, lyrics)
         return lyrics
+
+    # -- manual lyric search ---------------------------------------------
+
+    def search(
+        self,
+        query: str,
+        title: str = "",
+        artist: str = "",
+        limit: int = 12,
+    ) -> list[LyricsCandidate]:
+        """Search LRCLIB + the local .lrc folder for synced lyric candidates."""
+        query = " ".join((query or "").split())
+        title = " ".join((title or "").split())
+        artist = " ".join((artist or "").split())
+        results: list[LyricsCandidate] = []
+        # 1. local files matching the query / fields
+        local_terms = [token for token in re.split(r"\s+", f"{query} {title} {artist}".lower()) if token]
+        try:
+            local_files = sorted(self._local_dir.glob("*.lrc")) if self._local_dir.is_dir() else []
+        except OSError:
+            local_files = []
+        for path in local_files:
+            haystack = path.stem.lower()
+            if local_terms and not all(token in haystack for token in local_terms):
+                continue
+            raw = _read_lrc_file(path)
+            lyrics = parse_lrc(raw, source=f"Local file: {path.name}")
+            if not lyrics.has_timing:
+                continue
+            guess_title, guess_artist = _split_artist_title(path.stem)
+            results.append(
+                LyricsCandidate(
+                    origin="local",
+                    id=str(path),
+                    title=guess_title,
+                    artist=guess_artist,
+                    raw=raw,
+                    synced=True,
+                    filename=path.name,
+                )
+            )
+            if len(results) >= limit:
+                break
+
+        # 2. LRCLIB full-text search (and a structured track/artist search
+        #    when the caller supplied those separately)
+        attempts: list[dict] = []
+        if title:
+            params = {"track_name": title}
+            if artist:
+                params["artist_name"] = artist
+            attempts.append(params)
+        if query:
+            if title or artist:
+                attempts.append({"q": f"{title} {artist} {query}".strip()})
+            else:
+                attempts.append({"q": query})
+        seen_ids: set[str] = set()
+        for params in attempts:
+            if len(results) >= limit:
+                break
+            for item in self._request("search", params):
+                if not isinstance(item, dict):
+                    continue
+                synced = str(item.get("syncedLyrics") or "")
+                if not synced:
+                    continue
+                item_id = str(item.get("id") or "")
+                if item_id and item_id in seen_ids:
+                    continue
+                seen_ids.add(item_id)
+                try:
+                    item_duration = float(item.get("duration") or 0.0)
+                except (TypeError, ValueError):
+                    item_duration = 0.0
+                results.append(
+                    LyricsCandidate(
+                        origin="lrclib",
+                        id=item_id,
+                        title=str(item.get("trackName") or item.get("name") or ""),
+                        artist=str(item.get("artistName") or ""),
+                        album=str(item.get("albumName") or ""),
+                        duration=item_duration,
+                        raw=synced,
+                        synced=True,
+                    )
+                )
+                if len(results) >= limit:
+                    break
+        return results
 
     # -- lookup -----------------------------------------------------------
 

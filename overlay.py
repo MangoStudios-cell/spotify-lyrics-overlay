@@ -1,4 +1,4 @@
-﻿"""Frameless, always-on-top, click-through lyric widget.
+"""Frameless, always-on-top, click-through lyric widget.
 
 Two shapes:
   * square - 300x300 rounded now-playing card (default)
@@ -30,6 +30,8 @@ from PySide6.QtGui import (
     QPixmap,
 )
 from PySide6.QtWidgets import QWidget
+
+from artwork import dominant_color
 
 SHAPES = {
     "bar": {"label": "Bar (wide strip)", "size": (460, 76), "radius": 16},
@@ -167,6 +169,16 @@ def _clamp01(value: float) -> float:
     return 0.0 if value < 0.0 else 1.0 if value > 1.0 else value
 
 
+def _clamp_range(value, low: float, high: float, default: float) -> float:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return float(default)
+    if number != number:  # NaN
+        return float(default)
+    return max(float(low), min(float(high), number))
+
+
 def _ease_out_cubic(t: float) -> float:
     return 1.0 - (1.0 - t) ** 3
 
@@ -187,6 +199,29 @@ def _parse_hex(value: str | None) -> tuple[int, int, int] | None:
         return (int(value[1:3], 16), int(value[3:5], 16), int(value[5:7], 16))
     except ValueError:
         return None
+
+
+def _blur_image(image: QImage, radius: int) -> QImage:
+    """Fast approximate Gaussian blur (downscale + smooth upscale, twice).
+
+    Good enough for a soft-focus background, keeps the source cached and costs
+    a fraction of a real convolution per resize.
+    """
+    if radius <= 0 or image.isNull():
+        return image
+    w, h = image.width(), image.height()
+    factor = max(2.0, 1.0 + radius * 0.9)
+    small_w = max(1, int(round(w / factor)))
+    small_h = max(1, int(round(h / factor)))
+    small = image.scaled(
+        small_w, small_h, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation
+    )
+    if radius >= 6:
+        small = small.scaled(
+            max(1, small_w // 2), max(1, small_h // 2),
+            Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation,
+        )
+    return small.scaled(w, h, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation)
 
 
 class Overlay(QWidget):
@@ -228,6 +263,40 @@ class Overlay(QWidget):
         self._bg_pixmap_key: tuple | None = None
         self._bg_source_image: QImage | None = None
         self._bg_source_key: tuple | None = None
+
+        # v1.3: typography, background polish, album art, auto accent,
+        # translation line and audio-reactive levels.
+        self._font_family = str(settings.get("font_family") or "").strip()
+        self._text_scale = _clamp_range(settings.get("text_scale"), 0.8, 1.4, 1.0)
+        self._line_spacing = _clamp_range(settings.get("line_spacing"), 0.85, 1.35, 1.0)
+        self._bg_blur = int(round(_clamp_range(settings.get("bg_blur"), 0, 16, 0)))
+        self._bg_dim = _clamp_range(settings.get("bg_dim"), 0.0, 0.75, 0.0)
+        self._bg_fit = settings.get("bg_fit") if settings.get("bg_fit") in ("cover", "contain", "stretch") else "cover"
+        self._bg_focus_x = _clamp_range(settings.get("bg_focus_x"), 0.0, 1.0, 0.5)
+        self._bg_focus_y = _clamp_range(settings.get("bg_focus_y"), 0.0, 1.0, 0.5)
+        self._artwork_mode = (
+            settings.get("artwork_mode")
+            if settings.get("artwork_mode") in ("off", "card", "header", "background")
+            else "off"
+        )
+        self._artwork_image: QImage | None = None
+        self._artwork_origin: QImage | None = None
+        self._artwork_key: str = ""
+        self._artwork_bg_cache: QPixmap | None = None
+        self._artwork_bg_key: tuple | None = None
+        self._thumb_cache: dict[tuple, QPixmap] = {}
+        self._auto_accent = bool(settings.get("auto_accent", False))
+        self._auto_accent_rgb: tuple[int, int, int] | None = None
+        self._audio_reactive = bool(settings.get("audio_reactive", False))
+        self._audio_sensitivity = _clamp_range(settings.get("audio_sensitivity"), 0.25, 3.0, 1.0)
+        self._audio_level = 0.0
+        self._audio_bass = 0.0
+        self._audio_pulse = 0.0
+        self._trans_cur = ""
+        self._trans_next = ""
+        self._prev_trans = ""
+        # True while showing live call captions (plain, no lyric animation).
+        self._caption_mode = False
 
         (min_w, min_h), (max_w, max_h) = SIZE_RANGES[self._shape]
         self.setMinimumSize(min_w, min_h)
@@ -351,6 +420,7 @@ class Overlay(QWidget):
 
     def set_content(self, current: str, upcoming: str, animate: bool = True) -> None:
         self._placeholder_active = False
+        self._caption_mode = False
         current = " ".join((current or "").split())
         upcoming = " ".join((upcoming or "").split())
         if current == self._cur_text and upcoming == self._next_text:
@@ -386,6 +456,8 @@ class Overlay(QWidget):
         the Karaoke animation is selected and the value actually moved.
         """
         p = _clamp01(progress)
+        if self._caption_mode:
+            return
         if abs(p - self._line_progress) < 0.0005:
             return
         self._line_progress = p
@@ -523,6 +595,8 @@ class Overlay(QWidget):
         self.moved.emit(self.x(), self.y())
 
     def set_theme(self, theme_id: str, custom_bg: str | None = None, custom_image: str | None = None) -> None:
+        if theme_id not in THEMES and theme_id not in ("custom", "picture"):
+            return
         self._theme_id = theme_id
         if custom_bg is not None:
             self._custom_bg = custom_bg
@@ -599,6 +673,221 @@ class Overlay(QWidget):
         self._show_title = bool(enabled)
         self._sync_eq_timer()
         self.update()
+
+    def set_artwork_mode(self, mode: str) -> None:
+        if mode not in ("off", "card", "header", "background"):
+            return
+        self._artwork_mode = mode
+        self._chrome_key = None
+        self._thumb_cache.clear()
+        self._artwork_bg_key = None
+        self.update()
+
+    def set_artwork(self, image: QImage | None, key: str = "") -> None:
+        """Album art for the current track (None clears it)."""
+        if image is not None and image.isNull():
+            image = None
+        self._artwork_key = key or ""
+        self._artwork_origin = image
+        self._auto_accent_rgb = dominant_color(image) if image is not None else None
+        self._thumb_cache.clear()
+        self._artwork_bg_key = None
+        self._artwork_bg_cache = None
+        self._chrome_key = None
+        self.update()
+
+    def auto_accent_enabled(self) -> bool:
+        return bool(self._auto_accent)
+
+    def set_auto_accent(self, enabled: bool) -> None:
+        enabled = bool(enabled)
+        if enabled == self._auto_accent:
+            return
+        self._auto_accent = enabled
+        self._chrome_key = None
+        self.update()
+
+    def set_translation(self, current: str, upcoming: str = "") -> None:
+        """Second-language line(s) shown under the active lyric ("" hides it)."""
+        current = " ".join((current or "").split())
+        upcoming = " ".join((upcoming or "").split())
+        if current == self._trans_cur and upcoming == self._trans_next:
+            return
+        self._trans_cur = current
+        self._trans_next = upcoming
+        self.update()
+
+    def translation_active(self) -> bool:
+        return bool(self._trans_cur)
+
+    def _secondary_text(self) -> str:
+        if self._caption_mode:
+            return self._next_text
+        return self._trans_cur or self._next_text
+
+    def set_captions(self, current: str, previous: str = "", title: str = "", artist: str = "") -> None:
+        """Show live call captions: bright current phrase, dim previous one."""
+        current = " ".join((current or "").split())
+        previous = " ".join((previous or "").split())
+        self._caption_mode = bool(current or previous)
+        if title or artist:
+            self._track_title = title or self._track_title
+            self._track_artist = artist or self._track_artist
+        if current == self._cur_text and previous == self._next_text and self._anim_start is None:
+            self.update()
+            return
+        self._prev_text = ""
+        self._cur_text = current
+        self._next_text = previous
+        self._anim_start = None
+        self._line_done_at = None
+        self._line_progress = 0.0
+        self._line_shown = 0.0
+        self._progress_px = -1
+        self.update()
+
+    def set_audio_reactive(self, enabled: bool, sensitivity: float | None = None) -> None:
+        self._audio_reactive = bool(enabled)
+        if sensitivity is not None:
+            self._audio_sensitivity = _clamp_range(sensitivity, 0.25, 3.0, 1.0)
+        if not self._audio_reactive:
+            self._audio_level = 0.0
+            self._audio_bass = 0.0
+            self._audio_pulse = 0.0
+        self.update()
+
+    def set_audio_level(self, level: float, bass: float = 0.0, pulse: float = 0.0) -> None:
+        """Levels from the optional WASAPI loopback meter (0..1 each)."""
+        if not self._audio_reactive:
+            return
+        s = self._audio_sensitivity
+        level = _clamp01(level * s)
+        bass = _clamp01(bass * s)
+        pulse = _clamp01(pulse)
+        changed = (
+            abs(level - self._audio_level) > 0.015
+            or abs(bass - self._audio_bass) > 0.015
+            or abs(pulse - self._audio_pulse) > 0.02
+            or (pulse <= 0.0001 and self._audio_pulse > 0.0001)
+            or (level <= 0.0001 and self._audio_level > 0.0001)
+        )
+        if not changed:
+            return
+        self._audio_level = level
+        self._audio_bass = bass
+        self._audio_pulse = pulse
+        if self._playing and self.isVisible():
+            if not self._timer.isActive():
+                self._timer.setInterval(30)
+                self._timer.start()
+            self.update()
+
+    def set_font_family(self, family: str) -> None:
+        family = " ".join((family or "").split())[:64]
+        if family == self._font_family:
+            return
+        self._font_family = family
+        self._fonts.clear()
+        self._wrap_cache.clear()
+        self._karaoke_cache.clear()
+        self.update()
+
+    def font_family(self) -> str:
+        return self._font_family
+
+    def set_text_scale(self, scale: float) -> None:
+        scale = _clamp_range(scale, 0.8, 1.4, 1.0)
+        if abs(scale - self._text_scale) < 0.001:
+            return
+        self._text_scale = scale
+        self._fonts.clear()
+        self._wrap_cache.clear()
+        self._karaoke_cache.clear()
+        self.update()
+
+    def text_scale(self) -> float:
+        return self._text_scale
+
+    def set_line_spacing(self, value: float) -> None:
+        value = _clamp_range(value, 0.85, 1.35, 1.0)
+        if abs(value - self._line_spacing) < 0.001:
+            return
+        self._line_spacing = value
+        self._wrap_cache.clear()
+        self._karaoke_cache.clear()
+        self.update()
+
+    def line_spacing(self) -> float:
+        return self._line_spacing
+
+    def background_polish(self) -> dict:
+        return {
+            "blur": self._bg_blur,
+            "dim": self._bg_dim,
+            "fit": self._bg_fit,
+            "focus_x": self._bg_focus_x,
+            "focus_y": self._bg_focus_y,
+        }
+
+    def set_background_polish(
+        self,
+        *,
+        blur: int | None = None,
+        dim: float | None = None,
+        fit: str | None = None,
+        focus_x: float | None = None,
+        focus_y: float | None = None,
+    ) -> None:
+        changed = False
+        if blur is not None:
+            value = int(round(_clamp_range(blur, 0, 16, 0)))
+            if value != self._bg_blur:
+                self._bg_blur = value
+                changed = True
+        if dim is not None:
+            value = round(_clamp_range(dim, 0.0, 0.75, 0.0), 3)
+            if abs(value - self._bg_dim) > 0.0005:
+                self._bg_dim = value
+                changed = True
+        if fit is not None and fit in ("cover", "contain", "stretch") and fit != self._bg_fit:
+            self._bg_fit = fit
+            changed = True
+        if focus_x is not None:
+            value = round(_clamp_range(focus_x, 0.0, 1.0, 0.5), 3)
+            if abs(value - self._bg_focus_x) > 0.0005:
+                self._bg_focus_x = value
+                changed = True
+        if focus_y is not None:
+            value = round(_clamp_range(focus_y, 0.0, 1.0, 0.5), 3)
+            if abs(value - self._bg_focus_y) > 0.0005:
+                self._bg_focus_y = value
+                changed = True
+        if changed:
+            self._bg_pixmap_key = None
+            self._artwork_bg_key = None
+            self._chrome_key = None
+            self.update()
+
+    def snap_to_corner(self, corner: str = "bottom-right") -> None:
+        """Snap the card to a screen corner with the standard margin."""
+        if corner not in ("top-left", "top-right", "bottom-left", "bottom-right", "center"):
+            return
+        screen = QGuiApplication.screenAt(self.frameGeometry().center()) or QGuiApplication.primaryScreen()
+        if screen is None:
+            return
+        area = screen.availableGeometry()
+        if corner == "center":
+            x = area.left() + (area.width() - self.width()) // 2
+            y = area.top() + (area.height() - self.height()) // 2
+        else:
+            left = area.left() + MARGIN
+            right = area.right() - self.width() - MARGIN + 1
+            top = area.top() + MARGIN
+            bottom = area.bottom() - self.height() - MARGIN + 1
+            x = left if corner.endswith("left") else right
+            y = top if corner.startswith("top") else bottom
+        self.move(x, y)
+        self.moved.emit(self.x(), self.y())
 
     def set_bg_opacity(self, value: float) -> None:
         self._bg_opacity = min(0.95, max(0.15, float(value)))
@@ -946,18 +1235,24 @@ class Overlay(QWidget):
                 eased = progress * progress * (3.0 - 2.0 * progress)
                 self._vis_alpha = self._vis_from + (self._vis_to - self._vis_from) * eased
 
+        reactive_live = (
+            self._audio_reactive
+            and self._playing
+            and self.isVisible()
+            and (self._audio_level > 0.004 or self._audio_pulse > 0.004)
+        )
         self.update()
         transitioning = self._anim_start is not None or self._vis_start is not None
         karaoke_animating = (
             karaoke_live and abs(self._line_progress - self._line_shown) > 0.0004
         )
-        if not transitioning and not karaoke_animating and not done_active:
+        if not transitioning and not karaoke_animating and not done_active and not reactive_live:
             self._timer.stop()
             self._sync_eq_timer()
         else:
             # 30 fps while a line-change spring/fade or completion shimmer is
             # moving, 20 Hz for the steady word-fill sweep.
-            want = 30 if (transitioning or done_active) else 50
+            want = 30 if (transitioning or done_active or reactive_live) else 50
             if self._timer.interval() != want:
                 self._timer.setInterval(want)
             if not self._timer.isActive():
@@ -1009,8 +1304,65 @@ class Overlay(QWidget):
             gradient.setColorAt(position, QColor(rgb[0], rgb[1], rgb[2], alpha))
         return gradient
 
+    def _compose_background(
+        self,
+        image: QImage | None,
+        target_w: int,
+        target_h: int,
+        *,
+        fit: str,
+        focus_x: float,
+        focus_y: float,
+        blur: int,
+        dim: float,
+    ) -> QImage | None:
+        """Fit + focus-crop + blur + dim an image to the card's pixel size."""
+        if image is None or image.isNull() or target_w <= 0 or target_h <= 0:
+            return None
+        fit = fit if fit in ("cover", "contain", "stretch") else "cover"
+        if fit == "stretch":
+            canvas = image.scaled(
+                target_w, target_h, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation
+            ).convertToFormat(QImage.Format.Format_ARGB32_Premultiplied)
+        elif fit == "contain":
+            scale = min(target_w / image.width(), target_h / image.height())
+            scaled_w = max(1, int(round(image.width() * scale)))
+            scaled_h = max(1, int(round(image.height() * scale)))
+            scaled = image.scaled(
+                scaled_w, scaled_h, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation
+            )
+            top_rgb, bottom_rgb = self._theme_colors()
+            base = _mix(top_rgb, bottom_rgb, 0.5)
+            canvas = QImage(target_w, target_h, QImage.Format.Format_ARGB32_Premultiplied)
+            canvas.fill(QColor(base[0], base[1], base[2], 255))
+            painter = QPainter(canvas)
+            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+            px = (target_w - scaled_w) // 2
+            py = (target_h - scaled_h) // 2
+            painter.drawImage(QRectF(px, py, scaled_w, scaled_h), scaled, QRectF(scaled.rect()))
+            painter.end()
+        else:
+            scale = max(target_w / image.width(), target_h / image.height())
+            scaled_w = max(target_w, int(round(image.width() * scale)))
+            scaled_h = max(target_h, int(round(image.height() * scale)))
+            scaled = image.scaled(
+                scaled_w, scaled_h, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation
+            )
+            offset_x = int(round((scaled_w - target_w) * _clamp01(focus_x)))
+            offset_y = int(round((scaled_h - target_h) * _clamp01(focus_y)))
+            canvas = scaled.copy(offset_x, offset_y, target_w, target_h).convertToFormat(
+                QImage.Format.Format_ARGB32_Premultiplied
+            )
+        if blur > 0:
+            canvas = _blur_image(canvas, blur)
+        if dim > 0.001:
+            painter = QPainter(canvas)
+            painter.fillRect(0, 0, target_w, target_h, QColor(0, 0, 0, int(round(dim * 255))))
+            painter.end()
+        return canvas
+
     def _background_pixmap(self) -> QPixmap | None:
-        """User picture (or bundled meadow) cover-cropped to the card size."""
+        """User picture (or bundled meadow) fitted/zoomed to the card size."""
         path = Path(self._custom_image) if self._custom_image else DEFAULT_PICTURE
         try:
             mtime = path.stat().st_mtime
@@ -1019,7 +1371,17 @@ class Overlay(QWidget):
         dpr = self.devicePixelRatioF() or 1.0
         target_w = max(1, int(round(self.width() * dpr)))
         target_h = max(1, int(round(self.height() * dpr)))
-        key = (str(path), mtime, target_w, target_h)
+        key = (
+            str(path),
+            mtime,
+            target_w,
+            target_h,
+            self._bg_fit,
+            round(self._bg_focus_x, 3),
+            round(self._bg_focus_y, 3),
+            self._bg_blur,
+            round(self._bg_dim, 3),
+        )
         if self._bg_pixmap_key == key:
             return self._bg_pixmap
         # Load + downscale the source once (huge photos would otherwise be
@@ -1042,19 +1404,124 @@ class Overlay(QWidget):
             self._bg_pixmap = None
             self._bg_pixmap_key = key
             return None
-        scale = max(target_w / image.width(), target_h / image.height())
-        scaled_w = max(target_w, int(round(image.width() * scale)))
-        scaled_h = max(target_h, int(round(image.height() * scale)))
-        scaled = image.scaled(scaled_w, scaled_h, Qt.AspectRatioMode.IgnoreAspectRatio,
-                              Qt.TransformationMode.SmoothTransformation)
-        offset_x = (scaled_w - target_w) // 2
-        offset_y = (scaled_h - target_h) // 2
-        cropped = scaled.copy(offset_x, offset_y, target_w, target_h)
-        pixmap = QPixmap.fromImage(cropped)
+        composed = self._compose_background(
+            image,
+            target_w,
+            target_h,
+            fit=self._bg_fit,
+            focus_x=self._bg_focus_x,
+            focus_y=self._bg_focus_y,
+            blur=self._bg_blur,
+            dim=self._bg_dim,
+        )
+        if composed is None:
+            self._bg_pixmap = None
+            self._bg_pixmap_key = key
+            return None
+        pixmap = QPixmap.fromImage(composed)
         pixmap.setDevicePixelRatio(dpr)
         self._bg_pixmap = pixmap
         self._bg_pixmap_key = key
         return pixmap
+
+    def _artwork_background_pixmap(self) -> QPixmap | None:
+        """Album art as a soft full-bleed card background (artwork_mode=background)."""
+        image = self._artwork_origin
+        if image is None or image.isNull():
+            return None
+        dpr = self.devicePixelRatioF() or 1.0
+        target_w = max(1, int(round(self.width() * dpr)))
+        target_h = max(1, int(round(self.height() * dpr)))
+        key = (
+            self._artwork_key,
+            id(image),
+            target_w,
+            target_h,
+            self._bg_fit,
+            round(self._bg_focus_x, 3),
+            round(self._bg_focus_y, 3),
+            self._bg_blur,
+            round(self._bg_dim, 3),
+            self._theme_id,
+            self._custom_bg,
+        )
+        if self._artwork_bg_key == key:
+            return self._artwork_bg_cache
+        composed = self._compose_background(
+            image,
+            target_w,
+            target_h,
+            fit=self._bg_fit,
+            focus_x=self._bg_focus_x,
+            focus_y=self._bg_focus_y,
+            blur=self._bg_blur,
+            dim=self._bg_dim,
+        )
+        pixmap = None
+        if composed is not None:
+            pixmap = QPixmap.fromImage(composed)
+            pixmap.setDevicePixelRatio(dpr)
+        self._artwork_bg_cache = pixmap
+        self._artwork_bg_key = key
+        return pixmap
+
+    def _art_pixmap(self, size_px: int, radius_ratio: float = 0.18) -> QPixmap | None:
+        """Square, rounded, cover-cropped thumbnail of the current album art."""
+        image = self._artwork_origin
+        if image is None or image.isNull() or size_px <= 0:
+            return None
+        dpr = round(float(self.devicePixelRatioF() or 1.0), 2)
+        key = (self._artwork_key, id(image), size_px, dpr, round(radius_ratio, 2))
+        cached = self._thumb_cache.get(key)
+        if cached is not None:
+            return cached
+        if len(self._thumb_cache) > 24:
+            self._thumb_cache.clear()
+        target_w = max(1, int(round(size_px)))
+        target_h = target_w
+        canvas = QImage(target_w, target_h, QImage.Format.Format_ARGB32_Premultiplied)
+        canvas.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(canvas)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        path = QPainterPath()
+        radius = target_w * radius_ratio
+        path.addRoundedRect(QRectF(0.0, 0.0, target_w, target_h), radius, radius)
+        painter.setClipPath(path)
+        # Cover-crop into the square tile.
+        scale = max(target_w / image.width(), target_h / image.height())
+        sw = max(target_w, int(round(image.width() * scale)))
+        sh = max(target_h, int(round(image.height() * scale)))
+        scaled = image.scaled(sw, sh, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation)
+        painter.drawImage(
+            QRectF(0.0, 0.0, target_w, target_h),
+            scaled,
+            QRectF((sw - target_w) / 2.0, (sh - target_h) / 2.0, target_w, target_h),
+        )
+        painter.end()
+        pixmap = QPixmap.fromImage(canvas)
+        pixmap.setDevicePixelRatio(dpr)
+        self._thumb_cache[key] = pixmap
+        return pixmap
+
+    def _draw_art_tile(self, painter: QPainter, x: float, y: float, size: float, *, shadow: bool = True) -> None:
+        size_px = max(1, int(round(size * (self.devicePixelRatioF() or 1.0))))
+        pixmap = self._art_pixmap(size_px)
+        if pixmap is None:
+            return
+        rect = QRectF(x, y, size, size)
+        if shadow:
+            painter.save()
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(0, 0, 0, 70))
+            painter.drawRoundedRect(rect.translated(0.0, 2.0).adjusted(-1.0, -1.0, 1.0, 1.0), size * 0.2, size * 0.2)
+            painter.restore()
+        painter.drawPixmap(rect, pixmap, QRectF(pixmap.rect()))
+        painter.save()
+        painter.setPen(QPen(QColor(255, 255, 255, 46), 1.0))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawRoundedRect(rect.adjusted(0.5, 0.5, -0.5, -0.5), size * 0.18, size * 0.18)
+        painter.restore()
 
     def _draw_glow(self, painter: QPainter, rect: QRectF, flags: int, text: str, alpha: float) -> None:
         """Soft accent halo behind the current line (stroked glyph path)."""
@@ -1068,13 +1535,16 @@ class Overlay(QWidget):
         px = float(font.pixelSize() or 16)
         color = self._highlight() if self._accent() == (255, 255, 255) else self._accent()
         r, g, b = color
+        boost = 1.0 + (0.55 * self._audio_level if self._audio_reactive else 0.0)
         for width, alpha255 in ((px * 0.30, 46), (px * 0.14, 85)):
-            pen = QPen(QColor(r, g, b, int(alpha255 * alpha)), max(1.0, width))
+            pen = QPen(QColor(r, g, b, int(min(255, alpha255 * alpha * boost))), max(1.0, width))
             pen.setCapStyle(Qt.PenCapStyle.RoundCap)
             pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
             painter.strokePath(glyphs, pen)
 
     def _accent(self) -> tuple[int, int, int]:
+        if self._auto_accent and self._auto_accent_rgb is not None:
+            return self._auto_accent_rgb
         return ACCENTS.get(self._accent_id, ACCENTS["sky"])[1]
 
     def _highlight(self) -> tuple[int, int, int]:
@@ -1098,8 +1568,11 @@ class Overlay(QWidget):
             font = QFont()
             # Arial first: stays crisp even on machines where the Segoe UI
             # system font has been replaced with a pixel/display font.
-            font.setFamilies(["Inter", "Arial", "Segoe UI Variable", "Segoe UI"])
-            font.setPixelSize(size)
+            if self._font_family:
+                font.setFamilies([self._font_family, "Inter", "Arial", "Segoe UI Variable", "Segoe UI"])
+            else:
+                font.setFamilies(["Inter", "Arial", "Segoe UI Variable", "Segoe UI"])
+            font.setPixelSize(max(8, int(round(size * self._text_scale))))
             font.setWeight(weight)
             font.setStyleStrategy(QFont.StyleStrategy.PreferAntialias)
             self._fonts[key] = font
@@ -1205,8 +1678,10 @@ class Overlay(QWidget):
         painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
         painter.setOpacity(self._vis_alpha)
 
-        pixmap = self._background_pixmap() if self._theme_id == "picture" else None
-        if self._aurora:
+        pixmap = self._artwork_background_pixmap() if self._artwork_mode == "background" else None
+        if pixmap is None and self._theme_id == "picture":
+            pixmap = self._background_pixmap()
+        if self._aurora or (self._audio_reactive and self._playing and self._audio_level > 0.01):
             # Aurora's gradient moves every frame; paint the background live.
             self._paint_chrome(painter, pixmap)
         else:
@@ -1222,6 +1697,7 @@ class Overlay(QWidget):
                 self._accent_id,
                 self._locked,
                 self._bg_pixmap_key if pixmap is not None else None,
+                self._auto_accent_rgb if self._auto_accent else None,
             )
             if key != self._chrome_key or self._chrome_pixmap is None:
                 cw, ch = max(1, self.width()), max(1, self.height())
@@ -1236,10 +1712,21 @@ class Overlay(QWidget):
                 self._chrome_key = key
             painter.drawPixmap(0, 0, self._chrome_pixmap)
 
+        if self._audio_reactive and (self._audio_pulse > 0.01 or self._audio_level > 0.01):
+            r, g, b = self._accent()
+            glow = max(self._audio_pulse, self._audio_level * 0.65)
+            ring = QPen(QColor(r, g, b, int(200 * glow)), 1.4 + 3.2 * glow)
+            painter.save()
+            painter.setPen(ring)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawPath(self._card_path())
+            painter.restore()
+
         path = self._card_path()
         painter.setClipPath(path)
         if self._shape == "bar":
             self._paint_bar(painter)
+            self._draw_bar_art(painter)
         else:
             self._paint_square(painter)
 
@@ -1263,9 +1750,10 @@ class Overlay(QWidget):
         painter.drawRoundedRect(QRectF(pad, y, track_w, 3.0), 1.5, 1.5)
         if self._progress_px > 0:
             if self._glow:
-                painter.setBrush(QColor(r, g, b, 55))
+                boost = self._audio_bass if self._audio_reactive else 0.0
+                painter.setBrush(QColor(r, g, b, int(55 + 90 * boost)))
                 painter.drawRoundedRect(
-                    QRectF(pad, y - 2.0, max(3.0, float(self._progress_px)), 7.0), 3.5, 3.5
+                    QRectF(pad, y - 2.0 - 1.5 * boost, max(3.0, float(self._progress_px)), 7.0 + 3.0 * boost), 3.5, 3.5
                 )
             painter.setBrush(QColor(r, g, b, 220))
             painter.drawRoundedRect(QRectF(pad, y, max(3.0, float(self._progress_px)), 3.0), 1.5, 1.5)
@@ -1329,6 +1817,7 @@ class Overlay(QWidget):
         fill: float | None = None,
         rise: float = 0.0,
         shine: float | None = None,
+        tint: bool = False,
     ) -> None:
         if not text or alpha <= 0.01:
             return
@@ -1362,6 +1851,9 @@ class Overlay(QWidget):
         painter.drawText(rect.translated(0.0, 1.0), flags, elided)
         if sweep_x is None:
             painter.setPen(QColor(255, 255, 255, int(255 * alpha)))
+            if tint:
+                tr, tg, tb = self._highlight()
+                painter.setPen(QColor(tr, tg, tb, int(255 * alpha)))
             painter.drawText(rect, flags, elided)
         else:
             painter.setPen(QColor(255, 255, 255, int(255 * alpha * 0.82)))
@@ -1387,6 +1879,9 @@ class Overlay(QWidget):
         BAR_NEXT_PX = max(9, int(round(13 * _bar_scale)))
         pad = BAR_PAD_X
         max_w = self.width() - 2.0 * pad
+        art_reserve = self._bar_art_size()
+        if art_reserve > 0.0:
+            max_w = max(40.0, max_w - art_reserve - 12.0)
         _spacing = (BAR_ROW1_CY - BAR_ROW0_CY) * _bar_scale
         y0 = self.height() / 2.0 - _spacing / 2.0 - 4.0 * _bar_scale
         y1 = y0 + _spacing
@@ -1394,6 +1889,18 @@ class Overlay(QWidget):
         if self._anim_start is not None:
             u = min(1.0, (time.monotonic() - self._anim_start) / self._anim_duration())
         animating = self._anim_start is not None and u < 1.0
+        next_text = self._secondary_text()
+        tint = bool(self._trans_cur) and not self._caption_mode
+
+        if self._caption_mode:
+            if self._cur_text:
+                self._draw_bar_line(painter, self._cur_text, pad, max_w, y0, BAR_CUR_PX, QFont.Weight.DemiBold, 1.0)
+                self._draw_accent(painter, pad - 9.0, y0, 14.0, 0.85)
+            if next_text:
+                self._draw_bar_line(
+                    painter, next_text, pad, max_w, y1, BAR_NEXT_PX, QFont.Weight.Normal, NEXT_ALPHA
+                )
+            return
 
         if self._animation == "karaoke":
             self._paint_bar_karaoke(painter, pad, max_w, y0, y1, BAR_CUR_PX, BAR_NEXT_PX, _bar_scale, u, animating)
@@ -1403,8 +1910,8 @@ class Overlay(QWidget):
             if self._cur_text:
                 self._draw_bar_line(painter, self._cur_text, pad, max_w, y0, BAR_CUR_PX, QFont.Weight.DemiBold, 1.0)
                 self._draw_accent(painter, pad - 9.0, y0, 14.0, 0.85)
-            if self._next_text:
-                self._draw_bar_line(painter, self._next_text, pad, max_w, y1, BAR_NEXT_PX, QFont.Weight.Normal, NEXT_ALPHA)
+            if next_text:
+                self._draw_bar_line(painter, next_text, pad, max_w, y1, BAR_NEXT_PX, QFont.Weight.Normal, NEXT_ALPHA, tint=tint)
             self._draw_progress(painter, pad)
             return
 
@@ -1414,7 +1921,8 @@ class Overlay(QWidget):
             self._draw_bar_line(painter, self._cur_text, pad, max_w, y0, BAR_CUR_PX, QFont.Weight.DemiBold, fade)
             self._draw_accent(painter, pad - 9.0, y0, 14.0, 0.85 * fade)
             self._draw_bar_line(painter, self._cur_text, pad, max_w, y1, BAR_NEXT_PX, QFont.Weight.Normal, NEXT_ALPHA * (1.0 - fade))
-            self._draw_bar_line(painter, self._next_text, pad, max_w, y1, BAR_NEXT_PX, QFont.Weight.Normal, NEXT_ALPHA * fade)
+            if next_text:
+                self._draw_bar_line(painter, next_text, pad, max_w, y1, BAR_NEXT_PX, QFont.Weight.Normal, NEXT_ALPHA * fade, tint=tint)
             self._draw_progress(painter, pad)
             return
 
@@ -1447,11 +1955,11 @@ class Overlay(QWidget):
             self._draw_accent(painter, pad - 9.0, center, 6.0 + 8.0 * min(1.0, in_pos), 0.85 * _ease_out_cubic(in_p))
 
         next_p = _clamp01((u - 0.42) / 0.58)
-        if next_p > 0.0:
+        if next_p > 0.0 and next_text:
             next_e = _ease_out_cubic(next_p)
             self._draw_bar_line(
-                painter, self._next_text, pad, max_w, y1 + 14.0 * (1.0 - next_e), BAR_NEXT_PX,
-                QFont.Weight.Normal, NEXT_ALPHA * next_e,
+                painter, next_text, pad, max_w, y1 + 14.0 * (1.0 - next_e), BAR_NEXT_PX,
+                QFont.Weight.Normal, NEXT_ALPHA * next_e, tint=tint,
             )
         self._draw_progress(painter, pad)
 
@@ -1477,7 +1985,7 @@ class Overlay(QWidget):
             return QFontMetricsF(font).elidedText(text, Qt.TextElideMode.ElideRight, max_w)
 
         cur_text = _fit(self._cur_text, cur_px, QFont.Weight.DemiBold)
-        next_text = _fit(self._next_text, next_px, QFont.Weight.Normal)
+        next_text = _fit(self._secondary_text(), next_px, QFont.Weight.Normal)
         old_text = _fit(self._prev_text, cur_px, QFont.Weight.DemiBold) if (animating and self._prev_text) else ""
         done_p = self._line_done_progress()
 
@@ -1552,12 +2060,30 @@ class Overlay(QWidget):
                 rise = 10.0 * bar_scale * (1.0 - _ease_out_cubic(fold_p))
                 alpha = NEXT_ALPHA * fold_p
             self._draw_bar_line(
-                painter, next_text, pad, max_w, y1, next_px, QFont.Weight.Normal, alpha, rise=rise
+                painter, next_text, pad, max_w, y1, next_px, QFont.Weight.Normal, alpha, rise=rise,
+                tint=bool(self._trans_cur),
             )
 
         self._draw_progress(painter, pad)
 
     # -- painting: square shape ---------------------------------------------
+
+    def _bar_art_size(self) -> float:
+        if self._artwork_origin is None or self._artwork_mode not in ("card", "header"):
+            return 0.0
+        max_size = max(0.0, float(self.height()) - 22.0)
+        if self._artwork_mode == "card":
+            return min(max_size, 52.0 * min(1.35, max(0.85, self.height() / 76.0)))
+        return min(max_size, 30.0)
+
+    def _draw_bar_art(self, painter: QPainter) -> None:
+        size = self._bar_art_size()
+        if size <= 0.0:
+            return
+        pad = BAR_PAD_X
+        x = float(self.width()) - pad - size
+        y = (float(self.height()) - size) / 2.0 - 2.0
+        self._draw_art_tile(painter, x, y, size, shadow=self._artwork_mode == "card")
 
     def _paint_header(self, painter: QPainter) -> None:
         _sq = self._sq_scale()
@@ -1582,6 +2108,14 @@ class Overlay(QWidget):
             bar_x = eq_x + index * 5.6
             painter.drawRoundedRect(QRectF(bar_x, cy - h / 2.0 + 1.0, 3.2, h), 1.6, 1.6)
 
+        if self._artwork_origin is not None:
+            if self._artwork_mode == "header":
+                art_size = max(18.0, 24.0 * _sq)
+                self._draw_art_tile(painter, eq_x + 21.0 + 6.0, cy - art_size / 2.0, art_size, shadow=False)
+            elif self._artwork_mode == "card":
+                art_size = max(28.0, 40.0 * _sq)
+                self._draw_art_tile(painter, float(self.width()) - self._pad_x() - art_size, cy - art_size / 2.0, art_size)
+
         flags = int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         title_font = self._font(max(10, int(round(12 * _sq))), QFont.Weight.DemiBold)
         painter.setFont(title_font)
@@ -1603,8 +2137,17 @@ class Overlay(QWidget):
     def _header_text_metrics(self) -> tuple[float, float]:
         """(text_x, text_width) for the square header."""
         pad = self._pad_x()
+        sq = self._sq_scale()
         text_x = pad + 21.0 + 9.0
-        return text_x, self.width() - pad - text_x
+        right = float(self.width()) - pad
+        if self._artwork_origin is not None:
+            if self._artwork_mode == "header":
+                art_size = max(18.0, 24.0 * sq)
+                text_x = pad + 21.0 + 6.0 + art_size + 8.0
+            elif self._artwork_mode == "card":
+                art_size = max(28.0, 40.0 * sq)
+                right -= art_size + 8.0
+        return text_x, max(12.0, right - text_x)
 
     def _square_lyric_area(self) -> tuple[float, float]:
         scale = self._sq_scale()
@@ -1860,10 +2403,14 @@ class Overlay(QWidget):
         nxt_font: QFont,
     ) -> None:
         """Square card: karaoke fill + line-change kinetic entrance."""
+        _ls = self._line_spacing
+        CUR_LH = SQ_CUR_LINE_H * sq * _ls
+        NXT_LH = SQ_NEXT_LINE_H * sq * _ls
         cur_lines = self._wrap(self._cur_text, cur_font, inner)
-        nxt_lines = self._wrap(self._next_text, nxt_font, inner)
+        nxt_lines = self._wrap(self._secondary_text(), nxt_font, inner)
+        nxt_color = self._highlight() if self._trans_cur else (255, 255, 255)
         y, cur_h, gap = self._square_layout(
-            cur_lines, nxt_lines, SQ_CUR_LINE_H * sq, SQ_NEXT_LINE_H * sq, SQ_GAP * sq
+            cur_lines, nxt_lines, CUR_LH, NXT_LH, SQ_GAP * sq
         )
         u = 1.0
         if self._anim_start is not None:
@@ -1874,12 +2421,12 @@ class Overlay(QWidget):
 
         # 1. outgoing lyric glides up and dissolves through a clip band
         if old_lines:
-            old_h = len(old_lines) * SQ_CUR_LINE_H * sq
+            old_h = len(old_lines) * CUR_LH
             out_p = _clamp01(u / 0.20)
             out_e = _ease_out_cubic(out_p)
             old_y = y - 16.0 * sq * out_e
             self._draw_block(
-                painter, old_lines, cur_font, pad, inner, old_y, SQ_CUR_LINE_H * sq,
+                painter, old_lines, cur_font, pad, inner, old_y, CUR_LH,
                 1.0 - out_p,
                 clip_band=QRectF(-4.0, old_y - 2.0, float(self.width()) + 8.0, old_h + 6.0 * sq),
             )
@@ -1887,7 +2434,7 @@ class Overlay(QWidget):
                 self._draw_glyph_sweep(
                     painter,
                     [
-                        (QRectF(pad, old_y + index * SQ_CUR_LINE_H * sq, inner, SQ_CUR_LINE_H * sq), line, cur_font)
+                        (QRectF(pad, old_y + index * CUR_LH, inner, CUR_LH), line, cur_font)
                         for index, line in enumerate(old_lines)
                     ],
                     1.0 - out_p, done_p, pad, inner,
@@ -1920,7 +2467,7 @@ class Overlay(QWidget):
             elif done_p is not None:
                 shine = done_p
             self._draw_karaoke_block(
-                painter, cur_lines, cur_font, pad, inner, y, SQ_CUR_LINE_H * sq,
+                painter, cur_lines, cur_font, pad, inner, y, CUR_LH,
                 self._line_shown, rise=rise, alpha=alpha, shine=shine,
             )
             pill_h = min(cur_h, 18.0 * sq)
@@ -1937,16 +2484,16 @@ class Overlay(QWidget):
                 next_e = _ease_out_cubic(next_p)
                 nxt_y = y + cur_h + gap + 16.0 * sq * (1.0 - next_e)
                 self._draw_block(
-                    painter, nxt_lines, nxt_font, pad, inner, nxt_y, SQ_NEXT_LINE_H * sq, NEXT_ALPHA * next_e
+                    painter, nxt_lines, nxt_font, pad, inner, nxt_y, NXT_LH, NEXT_ALPHA * next_e, color=nxt_color
                 )
             elif animating:
                 na = _clamp01(u / 0.45)
                 self._draw_block(
-                    painter, nxt_lines, nxt_font, pad, inner, y + cur_h + gap, SQ_NEXT_LINE_H * sq, NEXT_ALPHA * na
+                    painter, nxt_lines, nxt_font, pad, inner, y + cur_h + gap, NXT_LH, NEXT_ALPHA * na, color=nxt_color
                 )
             else:
                 self._draw_block(
-                    painter, nxt_lines, nxt_font, pad, inner, y + cur_h + gap, SQ_NEXT_LINE_H * sq, NEXT_ALPHA
+                    painter, nxt_lines, nxt_font, pad, inner, y + cur_h + gap, NXT_LH, NEXT_ALPHA, color=nxt_color
                 )
 
         self._draw_progress(painter, pad)
@@ -1956,12 +2503,26 @@ class Overlay(QWidget):
             self._paint_header(painter)
         # Scaled local metrics shadow the module constants for this paint.
         _sq = self._sq_scale()
-        SQ_CUR_LINE_H = 29.0 * _sq
-        SQ_NEXT_LINE_H = 19.0 * _sq
+        _ls = self._line_spacing
+        SQ_CUR_LINE_H = 29.0 * _sq * _ls
+        SQ_NEXT_LINE_H = 19.0 * _sq * _ls
         pad = self._pad_x()
         inner = self.width() - 2.0 * pad
         cur_font = self._font(max(14, int(round(SQ_CUR_PX * _sq))), QFont.Weight.DemiBold)
         nxt_font = self._font(max(10, int(round(SQ_NEXT_PX * _sq))), QFont.Weight.Normal)
+        secondary = self._secondary_text()
+        nxt_color = self._highlight() if (self._trans_cur and not self._caption_mode) else (255, 255, 255)
+
+        if self._caption_mode:
+            cur_lines = self._wrap(self._cur_text, cur_font, inner)
+            nxt_lines = self._wrap(secondary, nxt_font, inner)
+            y, cur_h, gap = self._square_layout(cur_lines, nxt_lines, SQ_CUR_LINE_H, SQ_NEXT_LINE_H, SQ_GAP * _sq)
+            if cur_lines:
+                self._draw_block(painter, cur_lines, cur_font, pad, inner, y, SQ_CUR_LINE_H, 1.0)
+                self._draw_accent(painter, pad - 9.0, y + cur_h / 2.0, min(cur_h, 18.0), 0.85)
+            if nxt_lines:
+                self._draw_block(painter, nxt_lines, nxt_font, pad, inner, y + cur_h + gap, SQ_NEXT_LINE_H, NEXT_ALPHA)
+            return
 
         u = 1.0
         if self._anim_start is not None:
@@ -1972,14 +2533,14 @@ class Overlay(QWidget):
             return
         if not animating or self._animation == "fade":
             cur_lines = self._wrap(self._cur_text, cur_font, inner)
-            nxt_lines = self._wrap(self._next_text, nxt_font, inner)
+            nxt_lines = self._wrap(secondary, nxt_font, inner)
             y, cur_h, gap = self._square_layout(cur_lines, nxt_lines, SQ_CUR_LINE_H, SQ_NEXT_LINE_H, SQ_GAP * _sq)
             if not animating:
                 if cur_lines:
                     self._draw_block(painter, cur_lines, cur_font, pad, inner, y, SQ_CUR_LINE_H, 1.0)
                     self._draw_accent(painter, pad - 9.0, y + cur_h / 2.0, min(cur_h, 18.0), 0.85)
                 if nxt_lines:
-                    self._draw_block(painter, nxt_lines, nxt_font, pad, inner, y + cur_h + gap, SQ_NEXT_LINE_H, NEXT_ALPHA)
+                    self._draw_block(painter, nxt_lines, nxt_font, pad, inner, y + cur_h + gap, SQ_NEXT_LINE_H, NEXT_ALPHA, color=nxt_color)
             else:
                 fade = _ease_out_cubic(u)
                 old_cur = self._wrap(self._prev_text, cur_font, inner)
@@ -1990,13 +2551,13 @@ class Overlay(QWidget):
                 self._draw_block(painter, cur_lines, cur_font, pad, inner, y, SQ_CUR_LINE_H, fade)
                 if cur_lines:
                     self._draw_accent(painter, pad - 9.0, y + cur_h / 2.0, min(cur_h, 18.0), 0.85 * fade)
-                self._draw_block(painter, nxt_lines, nxt_font, pad, inner, y + cur_h + gap, SQ_NEXT_LINE_H, NEXT_ALPHA * fade)
+                self._draw_block(painter, nxt_lines, nxt_font, pad, inner, y + cur_h + gap, SQ_NEXT_LINE_H, NEXT_ALPHA * fade, color=nxt_color)
             self._draw_progress(painter, pad)
             return
 
         # ---- signature transition ----
         cur_lines = self._wrap(self._cur_text, cur_font, inner)
-        nxt_lines = self._wrap(self._next_text, nxt_font, inner)
+        nxt_lines = self._wrap(secondary, nxt_font, inner)
         old_lines = self._wrap(self._prev_text, cur_font, inner)
         y, cur_h, gap = self._square_layout(cur_lines, nxt_lines, SQ_CUR_LINE_H, SQ_NEXT_LINE_H, SQ_GAP * _sq)
         old_h = len(old_lines) * SQ_CUR_LINE_H
@@ -2035,6 +2596,6 @@ class Overlay(QWidget):
         if nxt_lines and next_p > 0.0:
             next_e = _ease_out_cubic(next_p)
             nxt_y = y + cur_h + gap + 16.0 * (1.0 - next_e)
-            self._draw_block(painter, nxt_lines, nxt_font, pad, inner, nxt_y, SQ_NEXT_LINE_H, NEXT_ALPHA * next_e)
+            self._draw_block(painter, nxt_lines, nxt_font, pad, inner, nxt_y, SQ_NEXT_LINE_H, NEXT_ALPHA * next_e, color=nxt_color)
 
         self._draw_progress(painter, pad)

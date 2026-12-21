@@ -4,8 +4,9 @@
 #   powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 #
 # What it does:
-#   1. Finds Python 3.9+ (tries winget if missing)
+#   1. Finds Python 3.10+ (tries winget if missing)
 #   2. Creates .venv and installs the packages in requirements.txt
+#      (plus the optional call-caption extras in requirements-voice.txt)
 #   3. Generates any missing app files (assets\meadow.png, app.ico)
 #   4. Creates the Desktop shortcut and the Start-with-Windows entry
 #   5. Starts the overlay in the background (silent)
@@ -61,7 +62,7 @@ function Write-InstallProgress(
 }
 
 # Returns an array like @("python") or @("py", "-3") or a full exe path
-# array, or $null when no working Python 3.9+ is found.
+# array, or $null when no working Python 3.10+ is found.
 function Find-BasePython {
     $candidates = New-Object System.Collections.ArrayList
     [void]$candidates.Add(@("python"))
@@ -89,7 +90,7 @@ function Find-BasePython {
             $out = & $cmd @extra -c "import sys; print(sys.version_info[0] * 100 + sys.version_info[1])" 2>$null
             if ($LASTEXITCODE -eq 0 -and $out) {
                 $ver = 0
-                if ([int]::TryParse(("" + ($out | Select-Object -First 1)).Trim(), [ref]$ver) -and $ver -ge 309) {
+                if ([int]::TryParse(("" + ($out | Select-Object -First 1)).Trim(), [ref]$ver) -and $ver -ge 310) {
                     return ,$cand  # leading comma keeps it an array (path / exe + args)
                 }
             }
@@ -116,7 +117,7 @@ $launch = Join-Path $root "launch.vbs"
 $icon = Join-Path $root "app.ico"
 
 try {
-    Write-InstallProgress 2 -1 "Preparing Python" "Checking for Python 3.9+" "Preparing the Python environment" "Installing dependencies"
+    Write-InstallProgress 2 -1 "Preparing Python" "Checking for Python 3.10+" "Preparing the Python environment" "Installing dependencies"
     Write-Host ""
     Write-Host "  Spotify Lyrics Overlay - installer" -ForegroundColor White
     Write-Note "Folder: $root"
@@ -137,7 +138,7 @@ try {
         Write-InstallProgress 6 -1 "Looking for Python" "Checking installed Python versions" "Preparing the Python environment" "Installing dependencies"
         $py = Find-BasePython
         if (-not $py -and -not $NoWinget) {
-            Write-Note "Python 3.9+ not found; trying winget (this can take a minute)..."
+            Write-Note "Python 3.10+ not found; trying winget (this can take a minute)..."
             Write-InstallProgress 9 -1 "Installing Python" "winget is installing Python 3.12 (this can take a minute)" "Preparing the Python environment" "Installing dependencies"
             $winget = Get-Command winget -ErrorAction SilentlyContinue
             if ($winget) {
@@ -152,7 +153,7 @@ try {
             $py = Find-BasePython
         }
         if (-not $py) {
-            throw "Python 3.9+ was not found. Install it from https://www.python.org/downloads/ (tick 'Add python.exe to PATH' and 'py launcher'), reopen the terminal and run this command again."
+            throw "Python 3.10+ was not found. Install it from https://www.python.org/downloads/ (tick 'Add python.exe to PATH' and 'py launcher'), reopen the terminal and run this command again."
         }
         Write-Note "creating .venv with: $($py -join ' ')"
         Write-InstallProgress 16 -1 "Creating the environment" "python -m venv .venv" "Preparing the Python environment" "Installing dependencies"
@@ -166,7 +167,7 @@ try {
 
     # --- 2. Packages -----------------------------------------------------
     Write-Step "Dependencies"
-    $probe = "import PySide6.QtWidgets, requests, winrt.windows.media.control"
+    $probe = "import PySide6.QtWidgets, PySide6.QtMultimedia, requests, numpy, mutagen, winrt.windows.media.control"
     $code = 1
     try {
         & $venvPy -c $probe 2>$null | Out-Null
@@ -182,15 +183,48 @@ try {
         Write-InstallProgress 30 -1 "Installing dependencies" "Updating pip" "Installing dependencies" "Finalizing installation"
         & $venvPy -m pip install --disable-pip-version-check --quiet --upgrade pip
         if ($LASTEXITCODE -ne 0) { throw "Could not update pip." }
-        Write-InstallProgress 40 -1 "Installing dependencies" "PySide6, requests, winrt (one-time download)" "Installing dependencies" "Finalizing installation"
+        Write-InstallProgress 40 -1 "Installing dependencies" "PySide6, requests, numpy, mutagen, winrt (one-time download)" "Installing dependencies" "Finalizing installation"
         & $venvPy -m pip install --disable-pip-version-check --quiet -r (Join-Path $root "requirements.txt")
         if ($LASTEXITCODE -ne 0) { throw "Installing requirements.txt failed (check the internet connection and try again)." }
         Write-InstallProgress 54 -1 "Installing dependencies" "Checking the imports" "Installing dependencies" "Finalizing installation"
         & $venvPy -c $probe 2>$null | Out-Null
         if ($LASTEXITCODE -ne 0) { throw "Packages installed but the import check still fails." }
         Write-Ok "packages installed"
-        Write-InstallProgress 58 1 "Dependencies installed" "PySide6, requests, winrt ready" "Installing dependencies" "Finalizing installation"
+        Write-InstallProgress 58 1 "Dependencies installed" "PySide6, requests, numpy, mutagen, winrt ready" "Installing dependencies" "Finalizing installation"
     }
+
+    # Optional call-caption extras (local speech-to-text + call-audio loopback).
+    $voiceReq = Join-Path $root "requirements-voice.txt"
+    # Check for the packages without importing them together: faster-whisper's
+    # native stack can set the thread's COM mode before uiautomation/comtypes
+    # initializes, which would make a combined import fail even when installed.
+    $voiceProbe = "import importlib.util as u, sys; sys.exit(0 if all(u.find_spec(n) for n in ('soundcard', 'faster_whisper', 'uiautomation')) else 1)"
+    $voiceOk = $false
+    if (Test-Path -LiteralPath $voiceReq) {
+        $voiceOk = $true
+        try {
+            & $venvPy -c $voiceProbe 2>$null | Out-Null
+            if ($LASTEXITCODE -ne 0) { $voiceOk = $false }
+        } catch { $voiceOk = $false }
+        if (-not $voiceOk) {
+            Write-Note "Installing call-caption extras (faster-whisper, soundcard; optional one-time download)..."
+            Write-InstallProgress 60 -1 "Installing call-caption extras" "Optional: faster-whisper + soundcard (local speech-to-text)" "Installing dependencies" "Finalizing installation"
+            & $venvPy -m pip install --disable-pip-version-check --quiet -r $voiceReq
+            if ($LASTEXITCODE -eq 0) {
+                $voiceOk = $true
+                try {
+                    & $venvPy -c $voiceProbe 2>$null | Out-Null
+                    if ($LASTEXITCODE -ne 0) { $voiceOk = $false }
+                } catch { $voiceOk = $false }
+            }
+        }
+    }
+    if ($voiceOk) {
+        Write-Ok "call captions ready (speech model downloads on first use; audio stays local)"
+    } else {
+        Write-Note "[warn] Optional call-caption extras were not installed; the overlay still works without them."
+    }
+    Write-InstallProgress 63 1 "Dependencies ready" "Ready to generate app files" "Finalizing installation" "Starting the overlay"
 
     # --- 3. Generated app files -----------------------------------------
     Write-Step "App files"
@@ -262,7 +296,9 @@ try {
     Write-Host "Done. Spotify Lyrics Overlay is ready." -ForegroundColor Green
     Write-Host "  * Tray icon: left-click show/hide (unlocks when locked), double-click lock, right-click menu"
     Write-Host "  * Hotkeys: Ctrl+Shift+L lock toggle, Ctrl+Alt+L unlock + show, Ctrl+Shift+Q quit"
-    Write-Host "  * Design: right-click the unlocked card, or tray icon > Design (shape, theme, picture folder, size, effects, layer)"
+    Write-Host "  * Design: right-click the unlocked card, or tray icon > Design / Preferences (themes, album art, typography, look codes)"
+    Write-Host "  * Search & Play: tray icon > Playback > Search & Play songs (free, no ads)"
+    Write-Host "  * Call captions: tray icon > Lyrics > Call captions (Discord presence)"
     Write-Host "  * Settings, logs and dropped pictures: $env:LOCALAPPDATA\SpotifyLyricsOverlay"
 
     exit 0

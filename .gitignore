@@ -7,6 +7,7 @@ error.log
 
 # Build output (the release zip is attached to GitHub Releases)
 dist/
+.pytest_cache/
 
 # Local scratch / test helpers
 _*.py

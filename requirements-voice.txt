@@ -1,0 +1,8 @@
+# Optional extras for "Call captions (Discord presence)" and the audio-reactive
+# meter. install.ps1 installs these when possible but warns and continues if
+# they cannot be installed; the overlay itself runs without them. Nothing is
+# uploaded -- speech models download on first use into
+# %LOCALAPPDATA%\SpotifyLyricsOverlay\models.
+faster-whisper>=1.0
+soundcard>=0.4.3
+uiautomation>=2.0

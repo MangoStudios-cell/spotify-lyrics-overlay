@@ -19,7 +19,7 @@ if ($LASTEXITCODE -ne 0) { throw "Could not install PyInstaller." }
 $mode = if ($OneFile) { "--onefile" } else { "--onedir" }
 $work = Join-Path $env:TEMP "SpotifyLyricsOverlay-build"
 $excludes = @(
-    "PySide6.QtNetwork", "PySide6.QtQml", "PySide6.QtQuick", "PySide6.QtQuickWidgets",
+    "PySide6.QtQml", "PySide6.QtQuick", "PySide6.QtQuickWidgets",
     "PySide6.QtSql", "PySide6.QtTest", "PySide6.QtXml", "PySide6.QtSvg"
 )
 $excludeArgs = $excludes | ForEach-Object { "--exclude-module"; $_ }
@@ -30,6 +30,13 @@ $dataArgs = @()
 if (Test-Path -LiteralPath $assets) {
     $dataArgs = @("--add-data", "$assets;assets")
 }
+# Optional voice packages are imported lazily; ship their data + native bits
+# so call captions (faster-whisper) and Discord speaker names (uiautomation)
+# work in the frozen exe as well.
+$collectArgs = @(
+    "--collect-all", "uiautomation",
+    "--collect-data", "faster_whisper"
+)
 
 & $python -m PyInstaller --noconfirm --clean --windowed $mode `
     --name "SpotifyLyricsOverlay" `
@@ -38,6 +45,7 @@ if (Test-Path -LiteralPath $assets) {
     --workpath $work `
     --specpath $work `
     @dataArgs `
+    @collectArgs `
     @excludeArgs `
     main.py
 

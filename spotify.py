@@ -21,6 +21,11 @@ class Playback:
     sampled_at: float
     key: str
     app_id: str = ""
+    # Built-in player only: local audio path (for sidecar .lrc lookup) and
+    # cover art URLs/files already known from the search result.
+    local_path: str = ""
+    artwork_url: str = ""
+    artwork_file: str = ""
 
 
 class SpotifyListener(threading.Thread):
@@ -55,6 +60,61 @@ class SpotifyListener(threading.Thread):
 
     def stop(self) -> None:
         self._stop.set()
+
+    def fetch_thumbnail(self, max_bytes: int = 8 * 1024 * 1024) -> bytes | None:
+        """Read the current SMTC session's album art as image bytes.
+
+        Blocking; call from a worker thread. Returns None when the session has
+        no thumbnail or the WinRT stream API is unavailable.
+        """
+        try:
+            import winrt.runtime as wr
+
+            wr.init_apartment(wr.ApartmentType.MULTI_THREADED)
+        except Exception:
+            pass
+        stream = None
+        reader = None
+        try:
+            from winrt.windows.media.control import (
+                GlobalSystemMediaTransportControlsSessionManager as Manager,
+                GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status,
+            )
+            from winrt.windows.storage.streams import DataReader
+
+            manager = self._manager
+            if manager is None:
+                manager = Manager.request_async().get()
+                self._manager = manager
+            session = self._pick_session(manager, Status)
+            if session is None:
+                return None
+            props = session.try_get_media_properties_async().get()
+            if props is None:
+                return None
+            ref = props.thumbnail
+            if ref is None:
+                return None
+            stream = ref.open_read_async().get()
+            if stream is None:
+                return None
+            size = int(stream.size)
+            if size <= 0 or size > max_bytes:
+                return None
+            reader = DataReader(stream.get_input_stream_at(0))
+            reader.load_async(size).get()
+            buffer = bytearray(size)
+            reader.read_bytes(buffer)
+            return bytes(buffer)
+        except Exception:
+            return None
+        finally:
+            for obj in (reader, stream):
+                if obj is not None:
+                    try:
+                        obj.close()
+                    except Exception:
+                        pass
 
     def _publish(self, playback: Playback | None) -> None:
         with self._lock:

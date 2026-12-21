@@ -1,0 +1,84 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows-tests:
+    name: Windows tests (Python ${{ matrix.python-version }})
+    runs-on: windows-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12"]
+    env:
+      QT_QPA_PLATFORM: offscreen
+      SLO_TEST: "1"
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: utf-8
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-voice.txt
+
+      - name: Install test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pytest
+
+      - name: Byte-compile
+        run: python -m compileall -q main.py overlay.py spotify.py lyrics.py hotkeys.py settings.py version.py presets.py artwork.py translate.py updater.py audio_reactive.py music.py call_captions.py captions_ui.py prefs.py search_ui.py tests
+
+      - name: PowerShell syntax check
+        shell: pwsh
+        run: |
+          $files = @(
+            "install.ps1", "install-online.template.ps1", "package.ps1",
+            "build-exe.ps1", "uninstall.ps1", "launch.vbs"
+          )
+          $failed = $false
+          foreach ($file in $files) {
+            if ($file.EndsWith(".vbs")) { continue }
+            $tokens = $null
+            $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PWD $file), [ref]$tokens, [ref]$errors)
+            if ($errors -and $errors.Count -gt 0) {
+              $failed = $true
+              Write-Error "$file has parse errors: $($errors[0].Message)"
+            } else {
+              Write-Host "OK $file"
+            }
+          }
+          if ($failed) { exit 1 }
+
+      - name: Hosted installer template must be pure ASCII without BOM
+        shell: pwsh
+        run: |
+          $bytes = [System.IO.File]::ReadAllBytes((Join-Path $PWD "install-online.template.ps1"))
+          if ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) {
+            Write-Error "install-online.template.ps1 starts with a UTF-8 BOM"
+            exit 1
+          }
+          $bad = @($bytes | Where-Object { $_ -gt 127 })
+          if ($bad.Count -gt 0) {
+            Write-Error "install-online.template.ps1 contains $($bad.Count) non-ASCII byte(s)"
+            exit 1
+          }
+          Write-Host "ASCII + no BOM OK"
+
+      - name: Run tests
+        run: pytest -q --maxfail=1

@@ -28,6 +28,7 @@ VK = {
     "UP": 0x26,
     "RIGHT": 0x27,
     "DOWN": 0x28,
+    "T": 0x54,
     "[": 0xDB,  # VK_OEM_4
     "]": 0xDD,  # VK_OEM_6
 }
@@ -65,6 +66,7 @@ class HotkeyManager:
         app.installNativeEventFilter(self._filter)
         self._next_id = 1
         self._registered: list[int] = []
+        self._transient: list[int] = []
 
     def register(self, name: str, modifiers: int, vk: int, callback) -> bool:
         hotkey_id = self._next_id
@@ -76,8 +78,28 @@ class HotkeyManager:
         self._registered.append(hotkey_id)
         return True
 
+    def register_transient(self, modifiers: int, vk: int, callback):
+        """Register a temporary hotkey; returns a release callable or None."""
+        hotkey_id = self._next_id
+        self._next_id += 1
+        if not _user32.RegisterHotKey(None, hotkey_id, modifiers | MOD_NOREPEAT, vk):
+            return None
+        self._filter.handlers[hotkey_id] = callback
+        self._transient.append(hotkey_id)
+
+        def release() -> None:
+            self._filter.handlers.pop(hotkey_id, None)
+            try:
+                self._transient.remove(hotkey_id)
+            except ValueError:
+                pass
+            _user32.UnregisterHotKey(None, hotkey_id)
+
+        return release
+
     def unregister_all(self) -> None:
-        for hotkey_id in self._registered:
+        for hotkey_id in self._registered + self._transient:
             _user32.UnregisterHotKey(None, hotkey_id)
         self._registered.clear()
+        self._transient.clear()
         self._filter.handlers.clear()
