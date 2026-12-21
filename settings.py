@@ -30,7 +30,10 @@ DEFAULTS = {
     "show_progress": True,
     "show_title": True,
     "offset_ms": 0,
-    "any_media_app": False,
+    # Watch every Windows media session (Spotify, Apple Music, SoundCloud /
+    # YouTube Music in a browser, ...), not just Spotify. On by default.
+    "any_media_app": True,
+    "settings_version": 2,
     "bar_width": None,
     "bar_height": None,
     "square_width": None,
@@ -57,6 +60,13 @@ def load() -> dict:
         for key in DEFAULTS:
             if key in raw:
                 data[key] = raw[key]
+        # v1 settings only knew Spotify; upgrade existing installs once to
+        # multi-app mode so SoundCloud, Apple Music, browsers etc. work
+        # without hunting for the toggle.
+        if int(raw.get("settings_version") or 1) < 2:
+            data["any_media_app"] = True
+            data["settings_version"] = 2
+            save(data)  # persist the upgrade so a later opt-out sticks
     return data
 
 

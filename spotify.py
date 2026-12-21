@@ -191,27 +191,92 @@ class SpotifyListener(threading.Thread):
         )
 
     def _pick_session(self, manager, Status):
+        """Choose the media session to follow.
+
+        In "all media apps" mode every Windows SMTC session is considered
+        (Spotify, Apple Music, SoundCloud/YouTube/etc. in a browser, ...):
+        the actively playing one wins, preferring the system's current
+        session when several are playing at once. Spotify-only mode keeps
+        the old Spotify-only filter.
+        """
         try:
             sessions = list(manager.get_sessions())
         except Exception:
-            return None
+            sessions = []
+        try:
+            current = manager.get_current_session()
+        except Exception:
+            current = None
 
-        candidates = [s for s in sessions if "spotify" in (s.source_app_user_model_id or "").lower()]
-        if not candidates and self._any_app:
-            try:
-                current = manager.get_current_session()
-            except Exception:
-                current = None
-            if current is not None:
+        if self._any_app:
+            candidates = [
+                s for s in sessions if (s.source_app_user_model_id or "").strip()
+            ] or sessions
+            if not candidates and current is not None:
                 candidates = [current]
-        if not candidates:
+            preferred = []
+            if current is not None:
+                try:
+                    cur_id = current.source_app_user_model_id or ""
+                except Exception:
+                    cur_id = ""
+            else:
+                cur_id = ""
+            # Current session first, then the rest.
+            for session in candidates:
+                try:
+                    if current is not None and (
+                        session is current
+                        or (cur_id and (session.source_app_user_model_id or "") == cur_id)
+                    ):
+                        preferred.append(session)
+                except Exception:
+                    continue
+            ordered = preferred + [s for s in candidates if s not in preferred]
+        else:
+            candidates = [
+                s for s in sessions if "spotify" in (s.source_app_user_model_id or "").lower()
+            ]
+            if not candidates and current is not None:
+                try:
+                    if "spotify" in (current.source_app_user_model_id or "").lower():
+                        candidates = [current]
+                except Exception:
+                    candidates = []
+            ordered = candidates
+        if not ordered:
             return None
 
-        for session in candidates:
+        changing = None
+        paused = None
+        for session in ordered:
             try:
                 info = session.get_playback_info()
-                if info is not None and info.playback_status == Status.PLAYING:
-                    return session
             except Exception:
                 continue
-        return candidates[0]
+            if info is None:
+                continue
+            status = info.playback_status
+            if status == Status.CLOSED:
+                continue
+            if status == Status.PLAYING:
+                return session
+            if self._any_app:
+                # Stale sessions (e.g. a browser tab that was closed) can
+                # stay listed as paused with no title; skip those.
+                try:
+                    props = session.try_get_media_properties_async().get()
+                    title = (props.title or "").strip() if props is not None else ""
+                except Exception:
+                    title = ""
+                if not title:
+                    continue
+            if status == Status.CHANGING and changing is None:
+                changing = session
+            if paused is None:
+                paused = session
+        if changing is not None:
+            return changing
+        if paused is not None:
+            return paused
+        return None

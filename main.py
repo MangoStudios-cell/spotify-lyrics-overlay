@@ -50,7 +50,7 @@ KEYEVENTF_KEYUP = 0x0002
 PLACEHOLDER_LOADING = "Loading lyrics\u2026"
 PLACEHOLDER_NONE = "No synced lyrics found"
 PLACEHOLDER_INTRO = "\u266a"
-PLACEHOLDER_IDLE = "Nothing playing \u2014 open Spotify"
+PLACEHOLDER_IDLE = "Nothing playing \u2014 play a song"
 ERROR_LOG = APP_DIR / "error.log"
 RUN_LOG = APP_DIR / "run.log"
 
@@ -518,8 +518,9 @@ class Controller:
 
         # -- category: App
         app_menu = menu.addMenu("App")
-        self._action(app_menu, "Watch any media app", self.set_any_app,
-                     checkable=True, checked=bool(self.settings.get("any_media_app")))
+        self._action(app_menu, "All media apps (Spotify, Apple Music, SoundCloud, browsers)",
+                     self.set_any_app, checkable=True,
+                     checked=bool(self.settings.get("any_media_app")))
         self._action(app_menu, "Start with Windows", self.set_start_with_windows,
                      checkable=True, checked=startup_script_path().exists())
         self._action(app_menu, "Pin tray icon in taskbar\u2026", self.open_tray_settings_help)
@@ -991,7 +992,7 @@ class Controller:
         else:
             hint = "Click to show/hide \u00b7 Double-click locks \u00b7 Right-click for menu"
         if playback is None:
-            self.tray.setToolTip(f"{APP_TITLE}\nSpotify is not playing (open Spotify)\n{hint}")
+            self.tray.setToolTip(f"{APP_TITLE}\nNothing is playing (open Spotify, Apple Music or SoundCloud)\n{hint}")
             return
         if playback.playing:
             text = f"{APP_TITLE}\n{playback.title}\n{playback.artist}"
@@ -1093,7 +1094,8 @@ class Controller:
             self.worker.request(playback)
             self._refresh_tray_menu()
             self._refresh_layer("track")
-            self._log(f"track: {playback.title} - {playback.artist} ({playback.duration:.0f}s)")
+            app_name = playback.app_id.rsplit("\\", 1)[-1].rsplit("/", 1)[-1] or "?"
+            self._log(f"track: {playback.title} - {playback.artist} ({playback.duration:.0f}s) via {app_name}")
 
         if not self._manual_hidden:
             self._set_overlay_visible(True)
@@ -1136,7 +1138,7 @@ class Controller:
         if lyrics is None or not lyrics.has_timing or not (0 <= index < len(lyrics.lines)):
             self.overlay.set_line_progress(0.0)
             return
-        times = [float(t) for t, _ in lyrics.lines]
+        times = getattr(lyrics, "times", None) or [float(t) for t, _ in lyrics.lines]
         start = times[index]
         end = times[index + 1] if index + 1 < len(times) else start + 4.5
         span = end - start

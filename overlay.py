@@ -269,9 +269,17 @@ class Overlay(QWidget):
         self._resize_origin: QPoint | None = None
         self._resize_start_size: tuple[int, int] | None = None
         self._fonts: dict[tuple[int, QFont.Weight], QFont] = {}
+        # Paint caches: wrapping and text shaping are the expensive parts of a
+        # frame, so the static card background and shaped lyric layers are
+        # reused instead of being re-rendered at animation frame rate.
+        self._wrap_cache: dict[tuple, list[str]] = {}
+        self._karaoke_cache: dict[tuple, tuple[QPixmap, QPixmap, float, float]] = {}
+        self._chrome_pixmap: QPixmap | None = None
+        self._chrome_key: tuple | None = None
 
         self._timer = QTimer(self)
-        self._timer.setInterval(32 if self._animation == "karaoke" else 16)
+        self._timer.setTimerType(Qt.TimerType.CoarseTimer)
+        self._timer.setInterval(50)
         self._timer.timeout.connect(self._tick)
 
         self._fx_phase = 0.0
@@ -354,7 +362,7 @@ class Overlay(QWidget):
             self._prev_text = self._cur_text
             self._cur_text = current
             self._anim_start = time.monotonic()
-            self._timer.start()
+            self._kick_timer(30 if self._animation == "karaoke" else 16)
         else:
             self._prev_text = ""
             self._cur_text = current
@@ -363,7 +371,7 @@ class Overlay(QWidget):
                 # First lyric line (no previous text to slide out): karaoke
                 # still gets its spring-rise entrance.
                 self._anim_start = time.monotonic()
-                self._timer.start()
+                self._kick_timer(30)
             self.update()
 
     def set_line_progress(self, progress: float) -> None:
@@ -382,12 +390,12 @@ class Overlay(QWidget):
             # Paused / hidden: freeze exactly on the synced position (seeks
             # while paused jump straight to the new fill point).
             self._line_shown = p
-            self.update()
+            if self._timer.isActive():
+                self.update()
             return
         if not self._timer.isActive():
             self._karaoke_last = time.monotonic()
-            self._timer.start()
-        self.update()
+            self._kick_timer(30 if self._anim_start is not None else 50)
 
     def restart_line_fill(self) -> None:
         """Restart the karaoke sweep at 0 for a new line, even if the text
@@ -429,7 +437,9 @@ class Overlay(QWidget):
         if playing and self._animation == "karaoke" and self.isVisible() and not self._placeholder_active:
             # Resume the smooth fill sweep from where it froze.
             self._karaoke_last = time.monotonic()
-            self._timer.start()
+            self._kick_timer(30 if self._anim_start is not None else 50)
+        elif not playing:
+            self._line_shown = self._line_progress
         self._sync_eq_timer()
         self.update()
 
@@ -441,7 +451,10 @@ class Overlay(QWidget):
         pixels = int(round(self._progress * track_w))
         if pixels != self._progress_px:
             self._progress_px = pixels
-            self.update()
+            # While the karaoke timer is repainting anyway, just bank the new
+            # bar length; don't schedule an extra repaint.
+            if not self._timer.isActive():
+                self.update()
 
     # -- design API -------------------------------------------------------
 
@@ -553,7 +566,6 @@ class Overlay(QWidget):
         if animation not in ANIMATIONS:
             return
         self._animation = animation
-        self._timer.setInterval(32 if animation == "karaoke" else 16)
         if animation == "off":
             self._prev_text = ""
             self._anim_start = None
@@ -562,7 +574,7 @@ class Overlay(QWidget):
             self._line_shown = self._line_progress
             self._karaoke_last = time.monotonic()
             if self.isVisible() and self._playing and self._line_progress > 0.0:
-                self._timer.start()
+                self._kick_timer(30 if self._anim_start is not None else 50)
         self._sync_eq_timer()
         self.update()
 
@@ -830,8 +842,20 @@ class Overlay(QWidget):
             return KARAOKE_SECONDS
         return SIGNATURE_SECONDS
 
+    def _kick_timer(self, interval: int) -> None:
+        """Start (or retarget) the animation timer.
+
+        Karaoke fill settles at 20 Hz, line-change springs run at ~30 Hz and
+        fades/other animations at ~60 Hz, so idle CPU stays near zero while
+        the motion still looks fluid.
+        """
+        if self._timer.interval() != interval:
+            self._timer.setInterval(interval)
+        if not self._timer.isActive():
+            self._timer.start()
+
     def _fx_tick(self) -> None:
-        """Advance the aurora phase only while playing (freezes on pause)."""
+        """Advance the aurora phase / equalizer while playing (freezes on pause)."""
         now = time.monotonic()
         if (
             self._fx_last_tick is not None
@@ -841,7 +865,10 @@ class Overlay(QWidget):
         ):
             self._fx_phase += min(0.25, max(0.0, now - self._fx_last_tick))
         self._fx_last_tick = now
-        self.update()
+        # During karaoke the animation timer is already painting; don't add
+        # a second repaint source for the equalizer (aurora still needs it).
+        if not self._timer.isActive() or self._aurora:
+            self.update()
 
     def _fade_to(self, target: float) -> None:
         if self._vis_start is None and abs(self._vis_alpha - target) < 0.005:
@@ -851,7 +878,7 @@ class Overlay(QWidget):
         self._vis_from = self._vis_alpha
         self._vis_to = target
         self._vis_start = time.monotonic()
-        self._timer.start()
+        self._kick_timer(16)
 
     def _tick(self) -> None:
         now = time.monotonic()
@@ -859,9 +886,9 @@ class Overlay(QWidget):
             self._anim_start = None
             self._prev_text = ""
 
-        # Karaoke fill: ease toward the synced fraction so the 20 Hz
-        # position updates read as one smooth sweep. The target stops
-        # moving when paused, so the fill freezes with it.
+        # Karaoke fill: ease toward the synced fraction so the 20 Hz position
+        # updates read as one smooth sweep. The target stops moving when
+        # paused, so the fill freezes with it.
         karaoke_live = (
             self._animation == "karaoke"
             and self.isVisible()
@@ -869,12 +896,14 @@ class Overlay(QWidget):
             and self._playing
         )
         if karaoke_live:
-            dt = min(0.08, max(0.0, now - self._karaoke_last))
+            dt = min(0.12, max(0.0, now - self._karaoke_last))
             self._karaoke_last = now
             diff = self._line_progress - self._line_shown
             if abs(diff) > 0.0004:
-                step = diff * (1.0 - math.exp(-dt * 10.0))
+                step = diff * (1.0 - math.exp(-dt * 14.0))
                 self._line_shown = _clamp01(self._line_shown + step)
+            else:
+                self._line_shown = self._line_progress
         else:
             # Paused / hidden / placeholder: the fill is frozen on the
             # synced position, never left lagging behind the target.
@@ -893,12 +922,19 @@ class Overlay(QWidget):
                 self._vis_alpha = self._vis_from + (self._vis_to - self._vis_from) * eased
 
         self.update()
+        transitioning = self._anim_start is not None or self._vis_start is not None
         karaoke_animating = (
-            self._animation == "karaoke" and abs(self._line_progress - self._line_shown) > 0.0004
+            karaoke_live and abs(self._line_progress - self._line_shown) > 0.0004
         )
-        if self._anim_start is None and self._vis_start is None and not karaoke_animating:
+        if not transitioning and not karaoke_animating:
             self._timer.stop()
             self._sync_eq_timer()
+        else:
+            # 30 fps while a line-change spring/fade is moving, 20 Hz for the
+            # steady word-fill sweep.
+            want = 30 if transitioning else 50
+            if self._timer.interval() != want:
+                self._timer.setInterval(want)
 
     # -- colors / fonts ---------------------------------------------------
 
@@ -1034,6 +1070,10 @@ class Overlay(QWidget):
         return font
 
     def _wrap(self, text: str, font: QFont, max_width: float, max_lines: int = 2) -> list[str]:
+        key = (text, font.pixelSize(), int(font.weight()), round(float(max_width), 1), max_lines)
+        cached = self._wrap_cache.get(key)
+        if cached is not None:
+            return cached
         words = text.split()
         if not words:
             return []
@@ -1057,6 +1097,9 @@ class Overlay(QWidget):
             if metrics.horizontalAdvance(line) > max_width:
                 line = metrics.elidedText(line, Qt.TextElideMode.ElideRight, max_width)
             result.append(line)
+        if len(self._wrap_cache) > 128:
+            self._wrap_cache.clear()
+        self._wrap_cache[key] = result
         return result
 
     # -- painting: shared -------------------------------------------------
@@ -1072,16 +1115,9 @@ class Overlay(QWidget):
         path.addRoundedRect(rect, radius, radius)
         return path
 
-    def paintEvent(self, event) -> None:  # noqa: N802
-        if self._vis_alpha <= 0.01:
-            return
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
-        painter.setOpacity(self._vis_alpha)
-
+    def _paint_chrome(self, painter: QPainter, pixmap: QPixmap | None = None) -> None:
+        """Static card layer: background, border and lock/resize affordance."""
         path = self._card_path()
-        pixmap = self._background_pixmap() if self._theme_id == "picture" else None
         if pixmap is not None:
             painter.save()
             painter.setClipPath(path)
@@ -1125,6 +1161,46 @@ class Overlay(QWidget):
             painter.setBrush(QColor(12, 12, 14, 230))
             painter.drawEllipse(QRectF(lock_x + 5.0, lock_y + 8.5, 2.4, 3.4))
 
+    def paintEvent(self, event) -> None:  # noqa: N802
+        if self._vis_alpha <= 0.01:
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+        painter.setOpacity(self._vis_alpha)
+
+        pixmap = self._background_pixmap() if self._theme_id == "picture" else None
+        if self._aurora:
+            # Aurora's gradient moves every frame; paint the background live.
+            self._paint_chrome(painter, pixmap)
+        else:
+            dpr = round(float(self.devicePixelRatioF()), 2)
+            key = (
+                self.width(),
+                self.height(),
+                dpr,
+                self._shape,
+                self._theme_id,
+                self._custom_bg,
+                self._bg_opacity,
+                self._accent_id,
+                self._locked,
+                self._bg_pixmap_key if pixmap is not None else None,
+            )
+            if key != self._chrome_key or self._chrome_pixmap is None:
+                cw, ch = max(1, self.width()), max(1, self.height())
+                pm = QPixmap(max(1, int(round(cw * dpr))), max(1, int(round(ch * dpr))))
+                pm.setDevicePixelRatio(dpr)
+                pm.fill(Qt.GlobalColor.transparent)
+                cp = QPainter(pm)
+                cp.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+                self._paint_chrome(cp, pixmap)
+                cp.end()
+                self._chrome_pixmap = pm
+                self._chrome_key = key
+            painter.drawPixmap(0, 0, self._chrome_pixmap)
+
+        path = self._card_path()
         painter.setClipPath(path)
         if self._shape == "bar":
             self._paint_bar(painter)
@@ -1526,6 +1602,92 @@ class Overlay(QWidget):
             self._draw_karaoke_line(painter, rect, flags, line, font, frac, alpha)
         painter.restore()
 
+    def _karaoke_layers(
+        self, text: str, font: QFont, box_w: float, box_h: float, flags: int
+    ) -> tuple[QPixmap, QPixmap, float, float, float, float]:
+        """Cached shaped text layers for one karaoke row.
+
+        Returns ``(dim_pixmap, bright_pixmap, text_w, margin, metrics_height,
+        dpr)``. Both pixmaps are painted once per (text, font, size, accent,
+        glow) and then only blitted + clipped per frame, which avoids shaping
+        the glyphs and stroking the glow path 30 times per second.
+        """
+        dpr = max(1.0, round(float(self.devicePixelRatioF()), 2))
+        key = (
+            text,
+            font.pixelSize(),
+            int(font.weight()),
+            round(box_w, 1),
+            round(box_h, 1),
+            flags,
+            self._accent_id,
+            bool(self._glow),
+            dpr,
+        )
+        cached = self._karaoke_cache.get(key)
+        if cached is not None:
+            return cached
+
+        margin = 8.0
+        lw, lh = max(1.0, box_w) + margin * 2.0, max(1.0, box_h) + margin * 2.0
+        local = QRectF(margin, margin, max(1.0, box_w), max(1.0, box_h))
+        metrics = QFontMetricsF(font)
+        text_w = max(1.0, metrics.horizontalAdvance(text))
+
+        def new_pixmap() -> QPixmap:
+            pm = QPixmap(max(1, int(round(lw * dpr))), max(1, int(round(lh * dpr))))
+            pm.setDevicePixelRatio(dpr)
+            pm.fill(Qt.GlobalColor.transparent)
+            return pm
+
+        # 1. dim layer: drop shadow + unsung lyric
+        dim = new_pixmap()
+        dp = QPainter(dim)
+        dp.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        dp.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+        dp.setFont(font)
+        dp.setPen(QColor(0, 0, 0, 120))
+        dp.drawText(local.translated(0.0, 1.0), flags, text)
+        dp.setPen(QColor(224, 228, 238, 126))
+        dp.drawText(local, flags, text)
+        dp.end()
+
+        # 2. bright layer: accent halo (if glow) + full-line bright gradient
+        bright = new_pixmap()
+        bp = QPainter(bright)
+        bp.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        bp.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+        bp.setFont(font)
+        hr, hg, hb = self._highlight()
+        bright_low = _mix((hr, hg, hb), (255, 255, 255), 0.16)
+        edge = _mix((hr, hg, hb), (255, 255, 255), 0.62)
+        if self._glow:
+            glyphs = QPainterPath()
+            baseline = local.center().y() + (metrics.ascent() - metrics.descent()) / 2.0
+            glyphs.addText(local.x(), baseline, font, text)
+            if not glyphs.isEmpty():
+                bp.setBrush(Qt.BrushStyle.NoBrush)
+                halo = QColor(hr, hg, hb, 58)
+                for pen_w in (max(1.6, local.height() * 0.11), max(0.8, local.height() * 0.055)):
+                    pen = QPen(halo, pen_w)
+                    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+                    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+                    bp.setPen(pen)
+                    bp.drawPath(glyphs)
+        grad = QLinearGradient(local.x(), 0.0, local.x() + text_w, 0.0)
+        grad.setColorAt(0.0, QColor(bright_low[0], bright_low[1], bright_low[2], 255))
+        grad.setColorAt(0.60, QColor(int(hr), int(hg), int(hb), 255))
+        grad.setColorAt(1.0, QColor(edge[0], edge[1], edge[2], 255))
+        bp.setPen(QPen(QBrush(grad), 1.0))
+        bp.drawText(local, flags, text)
+        bp.end()
+
+        result = (dim, bright, text_w, margin, metrics.height(), dpr)
+        if len(self._karaoke_cache) >= 8:
+            self._karaoke_cache.clear()
+        self._karaoke_cache[key] = result
+        return result
+
     def _draw_karaoke_line(
         self,
         painter: QPainter,
@@ -1536,76 +1698,45 @@ class Overlay(QWidget):
         frac: float,
         alpha: float,
     ) -> None:
-        """One karaoke lyric row: shadow + dim text, then the sung prefix as
-        a bright gradient clipped exactly to the glyphs, an accent halo when
-        glow is on, and a glowing leading edge + pulsing spark mid-line."""
-        metrics = QFontMetricsF(font)
-        painter.save()
-        painter.setFont(font)
-        # 1. drop shadow + dimmed (not yet sung) lyric
-        painter.setPen(QColor(0, 0, 0, int(120 * alpha)))
-        painter.drawText(rect.translated(0.0, 1.0), flags, text)
-        painter.setPen(QColor(224, 228, 238, int(126 * alpha)))
-        painter.drawText(rect, flags, text)
+        """One karaoke lyric row: cached shadow + dim text, cached bright sung
+        layer clipped at the leading edge, accent halo when glow is on, and a
+        glowing leading edge + pulsing spark mid-line."""
+        dim, bright, text_w, margin, m_height, _dpr = self._karaoke_layers(
+            text, font, rect.width(), rect.height(), flags
+        )
         frac = _clamp01(frac)
-        if frac <= 0.0005:
-            painter.restore()
-            return
-
         hr, hg, hb = self._highlight()
-        bright_low = _mix((hr, hg, hb), (255, 255, 255), 0.16)
-        edge = _mix((hr, hg, hb), (255, 255, 255), 0.62)
-        text_w = max(1.0, metrics.horizontalAdvance(text))
-
-        # 2. accent halo over the sung glyph shapes only (clipped at the edge)
-        if self._glow:
-            glyphs = QPainterPath()
-            baseline = rect.center().y() + (metrics.ascent() - metrics.descent()) / 2.0
-            glyphs.addText(rect.x(), baseline, font, text)
-            if not glyphs.isEmpty():
-                painter.save()
-                painter.setClipRect(QRectF(rect.x() - 2.0, rect.y() - 4.0, text_w * frac + 2.0, rect.height() + 8.0))
-                painter.setBrush(Qt.BrushStyle.NoBrush)
-                halo = QColor(hr, hg, hb, int(58 * _clamp01(frac * 1.35) * alpha))
-                for pen_w in (max(1.6, rect.height() * 0.11), max(0.8, rect.height() * 0.055)):
-                    pen = QPen(halo, pen_w)
-                    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
-                    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-                    painter.setPen(pen)
-                    painter.drawPath(glyphs)
-                painter.restore()
-
-        # 3. bright gradient fill for the sung prefix, clipped at the edge
+        origin = QPointF(rect.x() - margin, rect.y() - margin)
+        base_opacity = painter.opacity()
         painter.save()
-        clip_path = QPainterPath()
-        clip_path.addRect(QRectF(rect.x() - 1.0, rect.y() - 2.0, text_w * frac + 1.0, rect.height() + 4.0))
-        painter.setClipPath(clip_path, Qt.ClipOperation.IntersectClip)
-        fade_w = max(0.025, min(0.34, 18.0 / text_w))
-        edge_t = max(0.0, frac - fade_w)
-        grad = QLinearGradient(rect.x(), 0.0, rect.x() + text_w, 0.0)
-        grad.setColorAt(0.0, QColor(bright_low[0], bright_low[1], bright_low[2], int(255 * alpha)))
-        if edge_t > 0.0005:
-            grad.setColorAt(edge_t, QColor(int(hr), int(hg), int(hb), int(255 * alpha)))
-        grad.setColorAt(min(1.0, frac), QColor(edge[0], edge[1], edge[2], int(255 * alpha)))
-        if frac < 0.999:
-            grad.setColorAt(min(1.0, frac + 0.0005), QColor(edge[0], edge[1], edge[2], 0))
-        painter.setPen(QPen(QBrush(grad), 1.0))
-        painter.drawText(rect, flags, text)
-        painter.restore()
-
-        # 4. glowing leading edge + pulsing karaoke spark while mid-line
-        if frac < 0.999:
-            sx = rect.x() + text_w * frac
-            cy = rect.center().y()
-            half = min(rect.height() * 0.42, metrics.height() * 0.55)
-            pulse = 0.72 + 0.28 * math.sin(time.monotonic() * 9.0)
+        if alpha < 0.999:
+            painter.setOpacity(base_opacity * alpha)
+        painter.drawPixmap(origin, dim)
+        if frac > 0.0005:
+            # Clip the cached bright layer at the exact glyph fraction; the
+            # pixmap is drawn in widget coordinates so this is one rectangle.
             painter.save()
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QColor(int(hr), int(hg), int(hb), int(64 * pulse * alpha)))
-            painter.drawRoundedRect(QRectF(sx - 5.0, cy - half, 9.0, half * 2.0), 4.5, 4.5)
-            painter.setBrush(QColor(255, 255, 255, int(225 * alpha)))
-            painter.drawRoundedRect(QRectF(sx - 1.0, cy - half * 0.74, 2.0, half * 1.48), 1.0, 1.0)
+            painter.setClipRect(
+                QRectF(
+                    rect.x() - margin,
+                    rect.y() - margin,
+                    text_w * frac + margin + 2.0,
+                    rect.height() + margin * 2.0,
+                )
+            )
+            painter.drawPixmap(origin, bright)
             painter.restore()
+            if frac < 0.999:
+                painter.setOpacity(base_opacity)
+                sx = rect.x() + text_w * frac
+                cy = rect.center().y()
+                half = min(rect.height() * 0.42, m_height * 0.55)
+                pulse = 0.72 + 0.28 * math.sin(time.monotonic() * 9.0)
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(QColor(int(hr), int(hg), int(hb), int(64 * pulse * alpha)))
+                painter.drawRoundedRect(QRectF(sx - 5.0, cy - half, 9.0, half * 2.0), 4.5, 4.5)
+                painter.setBrush(QColor(255, 255, 255, int(225 * alpha)))
+                painter.drawRoundedRect(QRectF(sx - 1.0, cy - half * 0.74, 2.0, half * 1.48), 1.0, 1.0)
         painter.restore()
 
     def _paint_square_karaoke(

@@ -15,7 +15,7 @@ import requests
 from settings import CACHE_DIR
 
 API = "https://lrclib.net/api"
-USER_AGENT = "SpotifyLyricsOverlay/1.0 (local Windows desktop app)"
+USER_AGENT = "SpotifyLyricsOverlay/1.1 (local Windows desktop app)"
 TIMEOUT = 8.0
 NEGATIVE_TTL = 6 * 3600
 
@@ -27,6 +27,7 @@ _NOISE_SUFFIX = re.compile(
     r"(?:\d{4}\s+)?(?:remaster(?:ed)?|live|radio edit|single version|album version|"
     r"explicit|clean|mono|stereo|bonus track)(?:\s+\d{4})?"
     r"|from .*"
+    r"|official (?:music )?video|official audio|lyric video|lyrics|audio|visualizer|hd|4k"
     r")$",
     re.IGNORECASE,
 )
@@ -53,6 +54,10 @@ class Lyrics:
     @property
     def has_timing(self) -> bool:
         return bool(self.lines)
+
+    @property
+    def times(self) -> list[float]:
+        return self._times
 
 
 def parse_lrc(text: str, source: str = "") -> Lyrics:
@@ -141,45 +146,61 @@ class LyricsClient:
     # -- lookup -----------------------------------------------------------
 
     def _lookup(self, title: str, artist: str, album: str, duration: float) -> Lyrics | None:
-        attempts: list[tuple[str, dict]] = []
-
-        exact = {"track_name": title}
-        if artist:
-            exact["artist_name"] = artist
-        if album:
-            exact["album_name"] = album
-        if duration:
-            exact["duration"] = str(int(round(duration)))
-        attempts.append(("get", exact))
-
-        search = {"track_name": title}
-        if artist:
-            search["artist_name"] = artist
-        attempts.append(("search", dict(search)))
-
-        clean = clean_title(title)
-        if clean and clean.lower() != title.lower():
-            alt = {"track_name": clean}
-            if artist:
-                alt["artist_name"] = artist
-            attempts.append(("search", alt))
-
-        if clean:
-            attempts.append(("search", {"q": f"{clean} {artist}".strip()}))
+        # Browser / SoundCloud / Apple Music sessions sometimes omit the
+        # artist and put "Artist - Song" (or "Song - Artist") in the title.
+        # Try the metadata as-is first, then both split interpretations.
+        variants: list[tuple[str, str, str]] = [(title, artist, album)]
+        if not artist:
+            for sep in (" – ", " — ", " - ", " • ", " | "):
+                if sep in title:
+                    left, right = (part.strip() for part in title.split(sep, 1))
+                    if left and right:
+                        variants.append((right, left, ""))
+                        variants.append((left, right, ""))
+                    break
 
         seen: set[tuple] = set()
-        for kind, params in attempts:
-            signature = (kind, tuple(sorted(params.items())))
-            if signature in seen:
-                continue
-            seen.add(signature)
-            items = self._request(kind, params)
-            best = self._best(items, title, artist, duration)
-            if best is None:
-                continue
-            lyrics = parse_lrc(best.get("syncedLyrics") or "", source=f"LRCLIB #{best.get('id', '?')}")
-            if lyrics.has_timing:
-                return lyrics
+        for v_title, v_artist, v_album in variants:
+            attempts: list[tuple[str, dict]] = []
+
+            exact = {"track_name": v_title}
+            if v_artist:
+                exact["artist_name"] = v_artist
+            if v_album:
+                exact["album_name"] = v_album
+            if duration:
+                exact["duration"] = str(int(round(duration)))
+            attempts.append(("get", exact))
+
+            search = {"track_name": v_title}
+            if v_artist:
+                search["artist_name"] = v_artist
+            attempts.append(("search", dict(search)))
+
+            clean = clean_title(v_title)
+            if clean and clean.lower() != v_title.lower():
+                alt = {"track_name": clean}
+                if v_artist:
+                    alt["artist_name"] = v_artist
+                attempts.append(("search", alt))
+
+            if clean:
+                attempts.append(("search", {"q": f"{clean} {v_artist}".strip()}))
+                if not v_artist:
+                    attempts.append(("search", {"track_name": clean}))
+
+            for kind, params in attempts:
+                signature = (kind, tuple(sorted(params.items())))
+                if signature in seen:
+                    continue
+                seen.add(signature)
+                items = self._request(kind, params)
+                best = self._best(items, v_title, v_artist, duration)
+                if best is None:
+                    continue
+                lyrics = parse_lrc(best.get("syncedLyrics") or "", source=f"LRCLIB #{best.get('id', '?')}")
+                if lyrics.has_timing:
+                    return lyrics
         return None
 
     def _request(self, kind: str, params: dict) -> list[dict]:
