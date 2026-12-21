@@ -27,10 +27,15 @@ _NOISE_SUFFIX = re.compile(
     r"(?:\d{4}\s+)?(?:remaster(?:ed)?|live|radio edit|single version|album version|"
     r"explicit|clean|mono|stereo|bonus track)(?:\s+\d{4})?"
     r"|from .*"
-    r"|official (?:music )?video|official audio|lyric video|lyrics|audio|visualizer|hd|4k"
+    r"|official (?:music )?video|official audio|lyric video|lyrics|audio|visualizer|"
+    r"official|video|music video|mv|hd|hq|4k|8k|youtube(?: music)?|topic"
     r")$",
     re.IGNORECASE,
 )
+# YouTube auto-generated channels: "Artist - Topic", "ArtistVEVO",
+# "Artist - Official Artist Channel".
+_ARTIST_TOPIC = re.compile(r"\s*-\s*topic\s*$", re.IGNORECASE)
+_ARTIST_CHANNEL = re.compile(r"\s*-\s*official artist channel\s*$", re.IGNORECASE)
 
 
 @dataclass
@@ -95,10 +100,29 @@ def parse_lrc(text: str, source: str = "") -> Lyrics:
 
 
 def clean_title(title: str) -> str:
-    """Strip '(feat. X)' / '- Remastered 2011' noise to improve LRCLIB hits."""
+    """Strip '(feat. X)' / '- Remastered 2011' / YouTube noise to improve LRCLIB hits."""
     cleaned = _PAREN.sub("", title)
     cleaned = _NOISE_SUFFIX.sub("", cleaned)
     return cleaned.strip() or title.strip()
+
+
+def clean_artist(artist: str) -> str:
+    """Strip YouTube auto-generated channel decorations from a reported artist.
+
+    Browser sessions often report the uploader channel ("Artist - Topic",
+    "ArtistVEVO", "Artist - Official Artist Channel") instead of the
+    performer that LRCLIB indexes. Returns the original if nothing is left.
+    """
+    cleaned = (artist or "").strip()
+    original = cleaned
+    if not cleaned:
+        return ""
+    cleaned = _PAREN.sub("", cleaned).strip()
+    cleaned = _ARTIST_CHANNEL.sub("", cleaned).strip()
+    cleaned = _ARTIST_TOPIC.sub("", cleaned).strip()
+    if cleaned.lower().endswith("vevo") and len(cleaned) > 4:
+        cleaned = cleaned[:-4].strip()
+    return cleaned or original
 
 
 def _normalize(value: str) -> str:
@@ -441,61 +465,86 @@ class LyricsClient:
     # -- lookup -----------------------------------------------------------
 
     def _lookup(self, title: str, artist: str, album: str, duration: float) -> Lyrics | None:
-        # Browser / SoundCloud / Apple Music sessions sometimes omit the
-        # artist and put "Artist - Song" (or "Song - Artist") in the title.
-        # Try the metadata as-is first, then both split interpretations.
+        # Browser / SoundCloud / Apple Music / YouTube sessions are messy:
+        # the artist may be a YouTube channel ("Artist - Topic", "ArtistVEVO",
+        # "Artist - Official Artist Channel"), be missing entirely, or the
+        # title may hold "Artist - Song". Try the reported metadata first,
+        # then cleaned and split variants.
         variants: list[tuple[str, str, str]] = [(title, artist, album)]
-        if not artist:
-            for sep in (" – ", " — ", " - ", " • ", " | "):
-                if sep in title:
-                    left, right = (part.strip() for part in title.split(sep, 1))
-                    if left and right:
-                        variants.append((right, left, ""))
-                        variants.append((left, right, ""))
-                    break
+        if artist:
+            cleaned_artist = clean_artist(artist)
+            if cleaned_artist and cleaned_artist.lower() != artist.lower():
+                variants.append((title, cleaned_artist, album))
+        for sep in (" – ", " — ", " - ", " • ", " | ", " · "):
+            if sep in title:
+                left, right = (part.strip() for part in title.split(sep, 1))
+                if left and right:
+                    variants.append((right, left, ""))
+                    variants.append((left, right, ""))
+                    cleaned_left = clean_artist(left)
+                    if cleaned_left and cleaned_left != left:
+                        variants.append((right, cleaned_left, ""))
+                break
 
+        attempts: list[tuple[str, dict, str, str]] = []
+        title_only: list[tuple[str, dict, str, str]] = []
         seen: set[tuple] = set()
-        for v_title, v_artist, v_album in variants:
-            attempts: list[tuple[str, dict]] = []
 
-            exact = {"track_name": v_title}
+        def queue(
+            target: list[tuple[str, dict, str, str]],
+            kind: str,
+            params: dict,
+            match_title: str,
+            match_artist: str,
+        ) -> None:
+            signature = (kind, tuple(sorted(params.items())))
+            if signature in seen:
+                return
+            seen.add(signature)
+            target.append((kind, params, match_title, match_artist))
+
+        for v_title, v_artist, v_album in variants:
+            exact: dict = {"track_name": v_title}
             if v_artist:
                 exact["artist_name"] = v_artist
             if v_album:
                 exact["album_name"] = v_album
             if duration:
                 exact["duration"] = str(int(round(duration)))
-            attempts.append(("get", exact))
+            queue(attempts, "get", exact, v_title, v_artist)
 
-            search = {"track_name": v_title}
+            search: dict = {"track_name": v_title}
             if v_artist:
                 search["artist_name"] = v_artist
-            attempts.append(("search", dict(search)))
+            queue(attempts, "search", search, v_title, v_artist)
 
             clean = clean_title(v_title)
             if clean and clean.lower() != v_title.lower():
-                alt = {"track_name": clean}
+                alt: dict = {"track_name": clean}
                 if v_artist:
                     alt["artist_name"] = v_artist
-                attempts.append(("search", alt))
+                queue(attempts, "search", alt, clean, v_artist)
 
             if clean:
-                attempts.append(("search", {"q": f"{clean} {v_artist}".strip()}))
+                queue(attempts, "search", {"q": f"{clean} {v_artist}".strip()}, clean, v_artist)
                 if not v_artist:
-                    attempts.append(("search", {"track_name": clean}))
+                    queue(attempts, "search", {"track_name": clean}, clean, "")
 
-            for kind, params in attempts:
-                signature = (kind, tuple(sorted(params.items())))
-                if signature in seen:
-                    continue
-                seen.add(signature)
-                items = self._request(kind, params)
-                best = self._best(items, v_title, v_artist, duration)
-                if best is None:
-                    continue
-                lyrics = parse_lrc(best.get("syncedLyrics") or "", source=f"LRCLIB #{best.get('id', '?')}")
-                if lyrics.has_timing:
-                    return lyrics
+        # Last resort for browser/YouTube sessions whose "artist" is an
+        # uploader channel, not the performer: search by title only and let
+        # _best() score title + duration.
+        for candidate in [title, *(clean_title(v[0]) for v in variants)]:
+            if candidate:
+                queue(title_only, "search", {"track_name": candidate}, candidate, "")
+
+        for kind, params, match_title, match_artist in attempts + title_only:
+            items = self._request(kind, params)
+            best = self._best(items, match_title, match_artist, duration)
+            if best is None:
+                continue
+            lyrics = parse_lrc(best.get("syncedLyrics") or "", source=f"LRCLIB #{best.get('id', '?')}")
+            if lyrics.has_timing:
+                return lyrics
         return None
 
     def _request(self, kind: str, params: dict) -> list[dict]:
@@ -521,21 +570,27 @@ class LyricsClient:
 
     @staticmethod
     def _best(items: list[dict], title: str, artist: str, duration: float) -> dict | None:
-        want_title = _normalize(title)
-        want_artist = _normalize(artist)
+        want_titles = {_normalize(title), _normalize(clean_title(title))}
+        want_titles.discard("")
+        want_artist = _normalize(clean_artist(artist))
+        raw_artist = _normalize(artist)
         best: dict | None = None
         best_score = -1.0
         for item in items:
             if not isinstance(item, dict) or not item.get("syncedLyrics"):
                 continue
-            got_title = _normalize(item.get("trackName") or item.get("name") or "")
+            raw_title = item.get("trackName") or item.get("name") or ""
+            got_title = _normalize(raw_title)
+            got_clean = _normalize(clean_title(raw_title))
             got_artist = _normalize(item.get("artistName") or "")
             score = 0.0
-            if got_title == want_title:
+            if got_title in want_titles or got_clean in want_titles:
                 score += 3.0
-            elif want_title and (want_title in got_title or got_title in want_title):
+            elif any(w and (w in got_title or got_title in w) for w in want_titles):
                 score += 1.0
-            if want_artist and want_artist in got_artist:
+            if want_artist and (want_artist in got_artist or got_artist in want_artist):
+                score += 2.0
+            elif raw_artist and raw_artist in got_artist:
                 score += 2.0
             if duration:
                 try:

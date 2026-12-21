@@ -627,3 +627,59 @@ def test_translation_setting_enables_second_line_via_worker(controller, monkeypa
     assert controller.overlay._trans_cur == "[es] Second line"
     controller.set_translation_lang("")
     assert controller.overlay.translation_active() is False
+
+
+def test_tray_menu_has_open_in_youtube(controller):
+    playback = _spotify_playback()
+    FakeListener.instances[-1]._latest = playback
+    controller._playing = True
+    menu = controller._build_menu()
+    playback_menu = _find_action(menu, "Playback").menu()
+    items = [a.text().split("\t")[0] for a in playback_menu.actions()]
+    assert "Open now playing in YouTube (browser)" in items
+
+
+def test_open_current_in_youtube_uses_active_browser_playback(controller, monkeypatch):
+    import main as main_mod
+
+    opened: list[str] = []
+
+    def fake_open(url):
+        opened.append(url.toString())
+        return True
+
+    monkeypatch.setattr(main_mod.QDesktopServices, "openUrl", fake_open)
+    browser = _spotify_playback(title="Blender", artist="Laufey - Topic", app_id="MSEdge")
+    FakeListener.instances[-1]._latest = browser
+    controller.open_current_in_youtube()
+    assert len(opened) == 1
+    assert opened[0].startswith("https://www.youtube.com/results?search_query=")
+    assert "Blender" in opened[0] and "Laufey" in opened[0]
+
+    FakeListener.instances[-1]._latest = None
+    controller.open_current_in_youtube()
+    assert len(opened) == 1
+
+
+def test_tick_follows_browser_session_with_shared_timer(controller):
+    from overlay import FRAME_MS
+
+    listener = FakeListener.instances[-1]
+    browser = _spotify_playback(title="Blender", artist="Laufey - Topic", position=5.0, app_id="MSEdge")
+    listener._latest = browser
+    controller.tick()
+    assert controller.worker.requests == [browser.key]
+    lyrics = Lyrics([(1.0, "Line one"), (4.0, "Line two"), (12.0, "Line three")])
+    controller.worker.results.put((browser.key, lyrics))
+    controller.tick()
+    overlay = controller.overlay
+    assert overlay._cur_text == "Line two"
+    overlay._vis_alpha = 1.0
+    overlay._vis_start = None
+    overlay._line_shown = 0.25
+    overlay._line_progress = 0.5
+    overlay._karaoke_last = time.monotonic()
+    overlay._tick()
+    assert overlay._timer.isActive() and overlay._timer.interval() == FRAME_MS
+    assert controller._active_app_id() == "MSEdge"
+    assert controller._app_label("MSEdge") == "MSEdge"

@@ -9,6 +9,7 @@ from lyrics import (
     LyricsCandidate,
     LyricsClient,
     cache_key,
+    clean_artist,
     clean_title,
     find_local_lrc,
     parse_lrc,
@@ -227,3 +228,62 @@ def test_candidate_to_lyrics_none_when_unsynced():
 def test_lyrics_model_default_times():
     lyrics = Lyrics([(1.0, "a"), (2.0, "b")])
     assert lyrics.times == [1.0, 2.0]
+
+
+def test_clean_artist_strips_youtube_channel_decorations():
+    assert clean_artist("Daft Punk - Topic") == "Daft Punk"
+    assert clean_artist("TaylorSwiftVEVO") == "TaylorSwift"
+    assert clean_artist("Laufey - Official Artist Channel") == "Laufey"
+    assert clean_artist("Adele") == "Adele"
+    assert clean_artist("VEVO") == "VEVO"
+    assert clean_artist("") == ""
+    assert clean_title("Blinding Lights (Official Video) - Official Video") == "Blinding Lights"
+
+
+def test_browser_channel_artist_lookup_retries_with_cleaned_artist(tmp_path, monkeypatch):
+    client = _client(tmp_path)
+    calls: list[tuple[str, dict]] = []
+    hit = {
+        "id": 7,
+        "trackName": "Blinding Lights",
+        "artistName": "The Weeknd",
+        "duration": 200.0,
+        "syncedLyrics": "[00:01.00]I been tryna call\n",
+    }
+
+    def fake_request(kind: str, params: dict):
+        calls.append((kind, params))
+        # Only the cleaned-artist search resolves the hit.
+        if params.get("artist_name") == "The Weeknd":
+            return [hit]
+        return []
+
+    monkeypatch.setattr(client, "_request", fake_request)
+    lyrics = client.get("Blinding Lights", "The Weeknd - Topic", duration=200.0)
+    assert lyrics is not None and lyrics.lines[0][1] == "I been tryna call"
+    assert any(p.get("artist_name") == "The Weeknd" for _, p in calls)
+
+
+def test_browser_channel_artist_falls_back_to_title_only_search(tmp_path, monkeypatch):
+    client = _client(tmp_path)
+    calls: list[tuple[str, dict]] = []
+    hit = {
+        "id": 9,
+        "trackName": "From The Start",
+        "artistName": "Laufey",
+        "duration": 170.0,
+        "syncedLyrics": "[00:02.00]Don't you dare\n",
+    }
+
+    def fake_request(kind: str, params: dict):
+        calls.append((kind, params))
+        # A channel uploader name ("Random Uploads") never matches; the
+        # title-only search still finds the song and scores title+duration.
+        if "artist_name" not in params and params.get("track_name") == "From The Start":
+            return [hit]
+        return []
+
+    monkeypatch.setattr(client, "_request", fake_request)
+    lyrics = client.get("From The Start", "Random Uploads", duration=170.0)
+    assert lyrics is not None and lyrics.lines[0][1] == "Don't you dare"
+    assert any(kind == "search" and "artist_name" not in p for kind, p in calls)

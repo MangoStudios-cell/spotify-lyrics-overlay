@@ -34,6 +34,11 @@ def test_track_result_key_and_label():
     t = TrackResult(source="audius", id="abc", title="Song", artist="Artist")
     assert t.key == "audius:abc"
     assert t.source_label == SOURCE_LABELS["audius"]
+    assert music.youtube_search_url("Blinding Lights", "The Weeknd") == (
+        "https://www.youtube.com/results?search_query=Blinding+Lights+The+Weeknd"
+    )
+    assert music.youtube_search_url("  Song  ", "") == "https://www.youtube.com/results?search_query=Song"
+    assert music.youtube_search_url("A & B", "C/D") == "https://www.youtube.com/results?search_query=A+%26+B+C%2FD"
     assert TrackResult(source="weird", id="1", title="T", artist="A").source_label == "weird"
 
 

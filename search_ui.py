@@ -34,6 +34,7 @@ from music import (
     filter_local_tracks,
     scan_local_library,
     search_online,
+    youtube_search_url,
 )
 
 ONLINE_SOURCES = ("audius", "deezer", "itunes")
@@ -149,9 +150,13 @@ class SearchPlayDialog(QDialog):
         self.queue_button.clicked.connect(self.play_from_here)
         self.open_button = QPushButton("Open source page")
         self.open_button.clicked.connect(self._open_selected_page)
+        self.youtube_button = QPushButton("Open in YouTube")
+        self.youtube_button.setToolTip("Opens a YouTube search for the selected song in your default browser (no download or stream here).")
+        self.youtube_button.clicked.connect(self._open_selected_youtube)
         actions.addWidget(self.play_button)
         actions.addWidget(self.queue_button)
         actions.addWidget(self.open_button)
+        actions.addWidget(self.youtube_button)
         actions.addStretch(1)
         layout.addLayout(actions)
 
@@ -331,6 +336,7 @@ class SearchPlayDialog(QDialog):
         self.play_button.setEnabled(has)
         self.queue_button.setEnabled(has)
         self.open_button.setEnabled(bool(has and self._selected()[0].page_url))
+        self.youtube_button.setEnabled(has)
 
     def play_selected(self) -> None:
         track, row = self._selected()
@@ -346,6 +352,11 @@ class SearchPlayDialog(QDialog):
         track, _row = self._selected()
         if track is not None and track.page_url:
             QDesktopServices.openUrl(QUrl(track.page_url))
+
+    def _open_selected_youtube(self) -> None:
+        track, _row = self._selected()
+        if track is not None:
+            QDesktopServices.openUrl(QUrl(youtube_search_url(track.title, track.artist)))
 
     # -- transport sync ----------------------------------------------------
 

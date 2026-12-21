@@ -1185,7 +1185,7 @@ class Overlay(QWidget):
             self._anim_start = None
             self._prev_text = ""
 
-        # Karaoke fill: ease toward the synced fraction so the 20 Hz position
+        # Karaoke fill: ease toward the synced fraction so the synced position
         # updates read as one smooth sweep. The target stops moving when
         # paused, so the fill freezes with it.
         karaoke_live = (

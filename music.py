@@ -23,6 +23,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import quote_plus
 
 import requests
 
@@ -48,6 +49,20 @@ SOURCE_LABELS = {
     "local": "Local file",
 }
 PREVIEW_SECONDS = 30.0
+
+
+def youtube_search_url(title: str, artist: str = "") -> str:
+    """Plain YouTube search URL for a song, opened in the user's browser.
+
+    Hands off to the browser only: nothing is downloaded or streamed by the
+    overlay, no API key, and the user gets normal YouTube (with its own ads).
+    """
+    q = " ".join(
+        part
+        for part in (" ".join((title or "").split()), " ".join((artist or "").split()))
+        if part
+    )
+    return "https://www.youtube.com/results?search_query=" + quote_plus(q)
 
 _HEADERS = {"User-Agent": USER_AGENT}
 _ART_MEM: dict[str, bytes] = {}

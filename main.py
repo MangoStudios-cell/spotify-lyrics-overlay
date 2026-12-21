@@ -60,6 +60,7 @@ from music import (
     TrackResult,
     fetch_artwork_bytes,
     scan_local_library,
+    youtube_search_url,
 )
 from overlay import ACCENTS, ANIMATIONS, LAYERS, SHAPES, THEMES, Overlay, foreground_hwnd
 from prefs import PreferencesDialog
@@ -551,6 +552,8 @@ class Controller:
         player = getattr(self, "player", None)
         self._action(playback_menu, "Search & Play songs\u2026 (free, no ads)", self.open_search,
                      icon=self._opt_icon("SP_FileDialogContentsView"))
+        self._action(playback_menu, "Open now playing in YouTube (browser)", self.open_current_in_youtube,
+                     enabled=playback is not None, icon=self._opt_icon("SP_ComputerIcon"))
         self._action(playback_menu, "Stop built-in player", self.stop_playback,
                      enabled=player is not None and player.has_track())
         playback_menu.addSeparator()
@@ -830,6 +833,25 @@ class Controller:
             menu.deleteLater()
 
     # -- actions ----------------------------------------------------------
+
+    def open_current_in_youtube(self) -> None:
+        """Hand the now-playing song to a YouTube search in the default browser.
+
+        Works for every followed app (Spotify, YouTube itself, SoundCloud,
+        Apple Music, browsers) because it uses the same active Playback the
+        overlay shows. The overlay only opens the browser; it does not
+        download or stream YouTube media.
+        """
+        playback = self.active_playback()
+        if playback is None or not (playback.title or "").strip():
+            self._balloon("Nothing is playing yet.", 2500)
+            return
+        url = youtube_search_url(playback.title, playback.artist)
+        if QDesktopServices.openUrl(QUrl(url)):
+            self._log(f"opened in browser: YouTube search for {playback.title!r} by {playback.artist!r}")
+        else:
+            self._log("could not open default browser")
+            self._balloon("Could not open the default browser.", 3000)
 
     def media(self, command: str) -> None:
         playback = self.active_playback()
